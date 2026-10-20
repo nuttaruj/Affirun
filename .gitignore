@@ -6,3 +6,4 @@ backend/runs
 backend/samples
 .rolepod/
 backend/test/.out/
+backend/.vitest/

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { Cost } from "../cost.js";
 
@@ -90,6 +90,86 @@ export async function loadJob(runsDir: string, id: string): Promise<Job | null> 
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw e;
   }
+}
+
+/** A resume must use the stored job's parameters: shots from two models must never mix in one job. */
+export function assertJobMatches(job: Job, k: Omit<JobKey, "productDir">): void {
+  const diffs = (["model", "resolution", "seconds", "shotSeconds"] as const)
+    .filter((f) => job[f] !== k[f])
+    .map((f) => `${f}: stored ${job[f]}, requested ${k[f]}`);
+  if (diffs.length) throw new Error(`job ${job.id} parameter mismatch (${diffs.join("; ")}); use a new --job id or the stored values`);
+}
+
+export class JobLockedError extends Error {
+  constructor(
+    jobId: string,
+    readonly pid: number | null,
+  ) {
+    super(`job ${jobId} already running${pid ? ` (pid ${pid})` : ""}`);
+    this.name = "JobLockedError";
+  }
+}
+
+const lockPath = (runsDir: string, id: string) => join(jobDir(runsDir, id), ".lock");
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM"; // exists, owned by someone else
+  }
+}
+
+/** The pid holding a live lock on the job, or null when free or stale. Read-only. */
+export async function lockHolder(runsDir: string, id: string): Promise<number | null> {
+  try {
+    const raw = await readFile(lockPath(runsDir, id), "utf8");
+    const pid = (JSON.parse(raw) as { pid?: unknown }).pid;
+    return typeof pid === "number" && pidAlive(pid) ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Exclusive per-job lock (`runs/<id>/.lock`, created with O_EXCL, holding pid + startedAt).
+ * A lock whose pid is gone is stale and taken over. Returns the release function.
+ */
+export async function acquireLock(runsDir: string, id: string): Promise<() => Promise<void>> {
+  const path = lockPath(runsDir, id);
+  await mkdir(dirname(path), { recursive: true });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const fh = await open(path, "wx");
+      try {
+        await fh.writeFile(JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
+      } finally {
+        await fh.close();
+      }
+      return () => rm(path, { force: true });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    }
+    let raw = "";
+    let pid: number | null = null;
+    try {
+      raw = await readFile(path, "utf8");
+      const p = (JSON.parse(raw) as { pid?: unknown }).pid;
+      pid = typeof p === "number" ? p : null;
+    } catch {
+      // unreadable or half-written: its creator is still writing, treat as held
+    }
+    if (pid !== null && pidAlive(pid)) throw new JobLockedError(id, pid);
+    if (pid === null) {
+      // No readable pid: a creator mid-write holds it; one that crashed mid-write left it older than this.
+      const age = Date.now() - (await stat(path).then((s) => s.mtimeMs, () => Date.now()));
+      if (age < 10_000) throw new JobLockedError(id, null);
+    }
+    // Stale: remove only if it is still the same dead holder's file, then retry the exclusive create.
+    if ((await readFile(path, "utf8").catch(() => "")) === raw) await rm(path, { force: true });
+  }
+  throw new JobLockedError(id, null);
 }
 
 /** Saves are queued so parallel steps never race on the tmp file. */

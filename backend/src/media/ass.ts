@@ -10,10 +10,10 @@ export const DEFAULT_FONT_FAMILY = "Sukhumvit Set";
 /** Escape text for an ASS Dialogue line: override braces, backslashes, newlines. */
 export function escapeAss(text: string): string {
   // ASS has no backslash escape, so a literal one becomes the fullwidth look-alike;
-  // libass renders "\{" as a literal brace and a lone "}" outside an override block as-is.
+  // libass renders "\{" and "\}" as literal braces.
   return text
     .replace(/\\/g, "＼")
-    .replace(/\{/g, "\\{")
+    .replace(/[{}]/g, "\\$&")
     .replace(/\r\n|\r|\n/g, "\\N");
 }
 

@@ -3,7 +3,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { costOf, type AttemptLog, type Cost } from "../cost.js";
 import { probe } from "../media/ffprobe.js";
-import type { OpenRouterClient } from "./http.js";
+import { isRejection, type OpenRouterClient } from "./http.js";
 
 export const TTS_MODEL = "google/gemini-3.8-flash-tts";
 const SAMPLE_RATE = 24000;
@@ -86,20 +86,33 @@ export async function speak(
       ...(opts.instructions ? { instructions: opts.instructions } : {}),
     });
   } catch (e) {
-    opts.log?.append({ type: "result", status: "failed", cost: "unknown", error: e instanceof Error ? e.message : String(e) });
+    // A refusal created nothing (cost 0); a network error or 5xx may have been billed (unknown).
+    opts.log?.append({ type: "result", status: "failed", cost: isRejection(e) ? 0 : "unknown", error: e instanceof Error ? e.message : String(e) });
     throw e;
   }
+
+  const generationId = res.headers.get("x-generation-id") ?? undefined;
+  if (generationId) opts.log?.append({ type: "submitted", providerJobId: generationId });
   if (res.bytes.length === 0) {
     opts.log?.append({ type: "result", status: "failed", cost: "unknown", error: "empty audio" });
     throw new Error("speech response had no audio bytes");
   }
 
-  const generationId = res.headers.get("x-generation-id") ?? undefined;
-  if (generationId) opts.log?.append({ type: "submitted", providerJobId: generationId });
-
-  await mkdir(dirname(opts.outPath), { recursive: true });
-  await writeFile(opts.outPath, pcmToWav(res.bytes));
-  const { duration } = await probe(opts.outPath);
+  let duration: number;
+  try {
+    await mkdir(dirname(opts.outPath), { recursive: true });
+    await writeFile(opts.outPath, pcmToWav(res.bytes));
+    ({ duration } = await probe(opts.outPath));
+  } catch (e) {
+    // The request was paid: still record a terminal line, with the cost when the lookup knows it.
+    opts.log?.append({
+      type: "result",
+      status: "failed",
+      cost: await lookupCost(client, generationId),
+      error: e instanceof Error ? e.message : String(e),
+    });
+    throw e;
+  }
   const cost = await lookupCost(client, generationId);
   opts.log?.append({ type: "result", status: "completed", cost });
   return { path: opts.outPath, duration, generationId, cost };

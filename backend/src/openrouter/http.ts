@@ -13,14 +13,36 @@ export class HttpError extends Error {
   }
 }
 
+/** The request never produced an HTTP answer (connection failure or timeout): the provider may or may not have acted on it. */
+export class NetworkError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "NetworkError";
+  }
+}
+
+/** A 4xx (except 408) means the provider refused the request: nothing was created or charged. */
+export const isRejection = (e: unknown) =>
+  e instanceof HttpError && e.status >= 400 && e.status < 500 && e.status !== 408;
+
+export const isRateLimit = (e: unknown) => e instanceof HttpError && e.status === 429;
+
+export const JSON_TIMEOUT_MS = 60_000;
+export const BYTES_TIMEOUT_MS = 300_000;
+
 export interface ClientOptions {
   apiKey: string;
   fetchImpl?: FetchLike;
   baseUrl?: string;
+  /** Per-request timeout for JSON calls; default 60 s. */
+  timeoutMs?: number;
+  /** Per-request timeout for binary calls (video download, speech); default 300 s. */
+  bytesTimeoutMs?: number;
 }
 
 export interface OpenRouterClient {
-  json<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T>;
+  /** `timeoutMs` overrides the client's JSON timeout for this call (e.g. a slow planner). */
+  json<T>(method: "GET" | "POST", path: string, body?: unknown, opts?: { timeoutMs?: number }): Promise<T>;
   bytes(path: string): Promise<Buffer>;
   postBytes(path: string, body: unknown): Promise<{ bytes: Buffer; headers: Headers }>;
 }
@@ -31,7 +53,7 @@ export function createClient(opts: ClientOptions): OpenRouterClient {
   const base = opts.baseUrl ?? OPENROUTER_BASE;
   const redact = (s: string) => (apiKey ? s.split(apiKey).join("[redacted]") : s);
 
-  async function request(method: string, path: string, body?: unknown): Promise<Response> {
+  async function request(method: string, path: string, timeout: number, body?: unknown): Promise<Response> {
     const headers: Record<string, string> = { Authorization: `Bearer ${apiKey}` };
     if (body !== undefined) headers["Content-Type"] = "application/json";
     let res: Response;
@@ -40,9 +62,10 @@ export function createClient(opts: ClientOptions): OpenRouterClient {
         method,
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(timeout),
       });
     } catch (e) {
-      throw new Error(redact(`${method} ${path} failed: ${e instanceof Error ? e.message : String(e)}`));
+      throw new NetworkError(redact(`${method} ${path} failed: ${e instanceof Error ? e.message : String(e)}`));
     }
     if (!res.ok) {
       const text = redact(await res.text().catch(() => ""));
@@ -51,16 +74,29 @@ export function createClient(opts: ClientOptions): OpenRouterClient {
     return res;
   }
 
+  const jsonMs = opts.timeoutMs ?? JSON_TIMEOUT_MS;
+  const bytesMs = opts.bytesTimeoutMs ?? BYTES_TIMEOUT_MS;
+  // The body read shares the request signal, so a stalled body also ends as a NetworkError.
+  const readBody = async <T>(path: string, read: () => Promise<T>): Promise<T> => {
+    try {
+      return await read();
+    } catch (e) {
+      throw new NetworkError(redact(`${path} body unreadable: ${e instanceof Error ? e.message : String(e)}`));
+    }
+  };
+
   return {
-    async json<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
-      return (await (await request(method, path, body)).json()) as T;
+    async json<T>(method: "GET" | "POST", path: string, body?: unknown, callOpts?: { timeoutMs?: number }): Promise<T> {
+      const res = await request(method, path, callOpts?.timeoutMs ?? jsonMs, body);
+      return readBody(path, async () => (await res.json()) as T);
     },
     async bytes(path: string): Promise<Buffer> {
-      return Buffer.from(await (await request("GET", path)).arrayBuffer());
+      const res = await request("GET", path, bytesMs);
+      return readBody(path, async () => Buffer.from(await res.arrayBuffer()));
     },
     async postBytes(path: string, body: unknown) {
-      const res = await request("POST", path, body);
-      return { bytes: Buffer.from(await res.arrayBuffer()), headers: res.headers };
+      const res = await request("POST", path, bytesMs, body);
+      return readBody(path, async () => ({ bytes: Buffer.from(await res.arrayBuffer()), headers: res.headers }));
     },
   };
 }

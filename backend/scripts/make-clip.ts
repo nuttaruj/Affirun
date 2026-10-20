@@ -7,7 +7,7 @@ import { loadConfig } from "../src/config.js";
 import { createClient, type FetchLike } from "../src/openrouter/http.js";
 import { assertSupported, estimateCost, isTokenPriced, listVideoModels } from "../src/openrouter/video.js";
 import type { ProductInput } from "../src/plan/schema.js";
-import { jobDir, jobIdFor, loadJob } from "../src/pipeline/job.js";
+import { assertJobMatches, JobLockedError, jobDir, jobIdFor, loadJob, lockHolder } from "../src/pipeline/job.js";
 import { costReport, runJob } from "../src/pipeline/run.js";
 
 const backendRoot = fileURLToPath(new URL("..", import.meta.url));
@@ -76,6 +76,15 @@ export async function main(argv: string[], deps: MakeClipDeps = {}): Promise<num
   const shots = seconds / shotSeconds;
 
   const existing = await loadJob(runsDir, jobId);
+  if (existing) assertJobMatches(existing, { model, resolution, seconds, shotSeconds });
+  if (values["confirm-spend"]) {
+    // Fail fast before any provider call; runJob's exclusive lock is the real guard.
+    const holder = await lockHolder(runsDir, jobId);
+    if (holder) {
+      out(`job ${jobId} already running (pid ${holder}); no request sent`);
+      return 1;
+    }
+  }
   if (existing?.state === "done" && existsSync(join(jobDir(runsDir, jobId), "final.mp4"))) {
     out(`job ${jobId} already done: ${join(jobDir(runsDir, jobId), "final.mp4")} (no request sent)`);
     return 0;
@@ -97,22 +106,31 @@ export async function main(argv: string[], deps: MakeClipDeps = {}): Promise<num
     return 0;
   }
 
-  const job = await runJob({
-    client,
-    runsDir,
-    jobId,
-    product,
-    images,
-    model,
-    resolution,
-    seconds,
-    shotSeconds,
-    concurrency,
-    captions: deps.captions,
-    intervalMs: deps.intervalMs,
-    sleep: deps.sleep,
-    env: deps.env,
-  });
+  let job;
+  try {
+    job = await runJob({
+      client,
+      runsDir,
+      jobId,
+      product,
+      images,
+      model,
+      resolution,
+      seconds,
+      shotSeconds,
+      concurrency,
+      captions: deps.captions,
+      intervalMs: deps.intervalMs,
+      sleep: deps.sleep,
+      env: deps.env,
+    });
+  } catch (e) {
+    if (e instanceof JobLockedError) {
+      out(`${e.message}; no request sent`);
+      return 1;
+    }
+    throw e;
+  }
   const cost = costReport(job);
   const spent = `${usd(cost.total)}${cost.unknownCount ? ` + ${cost.unknownCount} unknown (${cost.unknown.join(", ")})` : ""}`;
   const dir = jobDir(runsDir, jobId);

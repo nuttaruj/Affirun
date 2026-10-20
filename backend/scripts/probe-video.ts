@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import { loadConfig } from "../src/config.js";
-import { createAttemptLog } from "../src/cost.js";
+import { createAttemptLog, type Cost } from "../src/cost.js";
 import { createClient, type FetchLike } from "../src/openrouter/http.js";
 import {
   assertSupported,
@@ -122,6 +122,7 @@ export async function main(argv: string[], deps: ProbeDeps = {}): Promise<number
       const runId = randomUUID();
       const log = createAttemptLog(runsDir, runId);
       const outPath = join(runsDir, runId, "video.mp4");
+      let cost: Cost = "unknown";
       try {
         const id = await submitVideo(
           client,
@@ -129,12 +130,13 @@ export async function main(argv: string[], deps: ProbeDeps = {}): Promise<number
           log,
         );
         const st = await pollVideo(client, id, { intervalMs: deps.intervalMs, sleep: deps.sleep, log });
+        cost = st.cost;
         if (st.status !== "completed") return [model, String(st.cost), `${st.status}: ${st.error ?? ""}`, "-"];
-        await downloadVideo(client, id, outPath);
+        await downloadVideo(client, id, outPath, { log, cost: st.cost });
         const p = await ffprobe(outPath);
         return [model, String(st.cost), `${p.duration} ${p.fps}fps ${p.size}`, outPath];
       } catch (e) {
-        return [model, "unknown", `error: ${e instanceof Error ? e.message : String(e)}`, "-"];
+        return [model, String(cost), `error: ${e instanceof Error ? e.message : String(e)}`, "-"];
       }
     }),
   );

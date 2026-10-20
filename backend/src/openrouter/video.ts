@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { costOf, type AttemptLog, type Cost } from "../cost.js";
-import type { OpenRouterClient } from "./http.js";
+import { HttpError, isRejection, type OpenRouterClient } from "./http.js";
 
 export const TERMINAL = ["completed", "failed", "cancelled", "expired"] as const;
 
@@ -88,18 +88,30 @@ export async function submitVideo(
     model: p.model,
     inputHash: createHash("sha256").update(p.imageDataUri).update("\0").update(p.prompt).digest("hex"),
   });
-  const res = await client.json<{ id: string }>("POST", "/videos", {
-    model: p.model,
-    prompt: p.prompt,
-    duration: p.duration,
-    resolution: p.resolution,
-    aspect_ratio: p.aspectRatio,
-    generate_audio: false,
-    frame_images: [{ type: "image_url", image_url: { url: p.imageDataUri }, frame_type: "first_frame" }],
-  });
+  let res: { id: string };
+  try {
+    res = await client.json<{ id: string }>("POST", "/videos", {
+      model: p.model,
+      prompt: p.prompt,
+      duration: p.duration,
+      resolution: p.resolution,
+      aspect_ratio: p.aspectRatio,
+      generate_audio: false,
+      frame_images: [{ type: "image_url", image_url: { url: p.imageDataUri }, frame_type: "first_frame" }],
+    });
+  } catch (e) {
+    // A refusal created nothing (cost 0); a network error or 5xx may have been billed (unknown).
+    log?.append({ type: "result", status: "failed", cost: isRejection(e) ? 0 : "unknown", error: errMsg(e) });
+    throw e;
+  }
   log?.append({ type: "submitted", providerJobId: res.id });
   return res.id;
 }
+
+const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** Errors worth retrying while a paid job may still be running: network, timeout, 408, 429, 5xx. */
+const isTransient = (e: unknown) => !(e instanceof HttpError) || e.status === 408 || e.status === 429 || e.status >= 500;
 
 export interface PollOptions {
   intervalMs?: number;
@@ -108,7 +120,11 @@ export interface PollOptions {
   log?: AttemptLog;
 }
 
-/** Polls until a terminal status; records status + usage.cost ("unknown" if absent). */
+/**
+ * Polls until a terminal status; records status + usage.cost ("unknown" if absent).
+ * Transient errors (network, timeout, 429, 5xx) are retried with backoff until the overall timeout;
+ * giving up logs a `result` with status "unknown" because the paid job may still be running.
+ */
 export async function pollVideo(
   client: OpenRouterClient,
   id: string,
@@ -116,9 +132,36 @@ export async function pollVideo(
 ): Promise<VideoStatus & { cost: Cost }> {
   const interval = opts.intervalMs ?? 30000;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-  const deadline = Date.now() + (opts.timeoutMs ?? 30 * 60_000);
+  const timeout = opts.timeoutMs ?? 30 * 60_000;
+  const start = Date.now();
+  // Slept time counts as elapsed even when `sleep` is injected, so the timeout always ends the loop.
+  let slept = 0;
+  const elapsed = () => Math.max(Date.now() - start, slept);
+  const wait = async (ms: number) => {
+    slept += ms;
+    await sleep(ms);
+  };
+  const giveUp = (message: string): never => {
+    opts.log?.append({ type: "result", status: "unknown", cost: "unknown", error: message });
+    throw new Error(message);
+  };
+  let errors = 0;
   for (;;) {
-    const st = await client.json<VideoStatus>("GET", `/videos/${encodeURIComponent(id)}`);
+    let st: VideoStatus;
+    try {
+      st = await client.json<VideoStatus>("GET", `/videos/${encodeURIComponent(id)}`);
+      errors = 0;
+    } catch (e) {
+      if (!isTransient(e)) {
+        opts.log?.append({ type: "result", status: "unknown", cost: "unknown", error: errMsg(e) });
+        throw e;
+      }
+      const delay = Math.min(Math.max(interval, 1000) * 2 ** errors, 60_000);
+      errors++;
+      if (elapsed() + delay > timeout) giveUp(`video ${id} poll kept failing until timeout: ${errMsg(e)}`);
+      await wait(delay);
+      continue;
+    }
     if ((TERMINAL as readonly string[]).includes(st.status)) {
       const cost = costOf(st.usage);
       opts.log?.append({
@@ -130,15 +173,26 @@ export async function pollVideo(
       });
       return { ...st, cost };
     }
-    if (Date.now() + interval > deadline) throw new Error(`video ${id} still ${st.status} after timeout`);
-    await sleep(interval);
+    if (elapsed() + interval > timeout) giveUp(`video ${id} still ${st.status} after timeout`);
+    await wait(interval);
   }
 }
 
-export async function downloadVideo(client: OpenRouterClient, id: string, outPath: string): Promise<void> {
-  const bytes = await client.bytes(`/videos/${encodeURIComponent(id)}/content?index=0`);
-  await mkdir(dirname(outPath), { recursive: true });
-  await writeFile(outPath, bytes);
+/** On failure appends a `result` (failed; the cost already seen at poll time, else "unknown") and rethrows. */
+export async function downloadVideo(
+  client: OpenRouterClient,
+  id: string,
+  outPath: string,
+  opts: { log?: AttemptLog; cost?: Cost } = {},
+): Promise<void> {
+  try {
+    const bytes = await client.bytes(`/videos/${encodeURIComponent(id)}/content?index=0`);
+    await mkdir(dirname(outPath), { recursive: true });
+    await writeFile(outPath, bytes);
+  } catch (e) {
+    opts.log?.append({ type: "result", status: "failed", cost: opts.cost ?? "unknown", error: `download: ${errMsg(e)}` });
+    throw e;
+  }
 }
 
 /**
@@ -148,7 +202,8 @@ export async function downloadVideo(client: OpenRouterClient, id: string, outPat
  */
 export function estimateCost(info: VideoModelInfo, duration: number, resolution: string): number | null {
   const skus = info.pricing_skus ?? {};
-  const val = (k: string) => (k in skus ? Number(skus[k]) : NaN);
+  // A blank string would coerce to 0 and underestimate; treat it as absent.
+  const val = (k: string) => (k in skus && String(skus[k]).trim() !== "" ? Number(skus[k]) : NaN);
   let rate = NaN;
   for (const sfx of [`_${resolution}`, ""]) {
     const cents = val(`cents_per_video_output_second${sfx}`) / 100;

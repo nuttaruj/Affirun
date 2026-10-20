@@ -4,12 +4,14 @@ import { join } from "node:path";
 import { createAttemptLog, type AttemptLog } from "../cost.js";
 import { compose, TimingError } from "../media/compose.js";
 import type { Caption } from "../media/ass.js";
-import { HttpError, type OpenRouterClient } from "../openrouter/http.js";
+import { HttpError, isRateLimit, isRejection, NetworkError, type OpenRouterClient } from "../openrouter/http.js";
 import { speak } from "../openrouter/tts.js";
 import { downloadVideo, imageToDataUri, pollVideo, submitVideo } from "../openrouter/video.js";
 import { PlanError, planClip } from "../plan/planner.js";
 import type { CreativePlan, ProductInput } from "../plan/schema.js";
 import {
+  acquireLock,
+  assertJobMatches,
   createJobStore,
   jobDir,
   loadJob,
@@ -22,6 +24,8 @@ import {
 } from "./job.js";
 
 export const MAX_SHOT_ATTEMPTS = 2;
+/** Tries per submit when the provider answers 429 (nothing was created); not counted as a shot attempt. */
+export const MAX_RATE_LIMIT_TRIES = 3;
 
 export interface RunOptions {
   client: OpenRouterClient;
@@ -38,12 +42,10 @@ export interface RunOptions {
   captions?: boolean;
   intervalMs?: number;
   sleep?: (ms: number) => Promise<void>;
+  /** First 429 backoff; doubles per retry. Default 1000. */
+  retryBaseMs?: number;
   env?: NodeJS.ProcessEnv;
 }
-
-/** A 4xx (except 408) means the provider refused the request: nothing was created or charged. */
-const isRejection = (e: unknown) =>
-  e instanceof HttpError && e.status >= 400 && e.status < 500 && e.status !== 408;
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -103,11 +105,22 @@ export function costReport(job: Job) {
   };
 }
 
+/** One process per job: the lock is held for the whole run, so a second run makes no provider call. */
 export async function runJob(o: RunOptions): Promise<Job> {
+  const release = await acquireLock(o.runsDir, o.jobId);
+  try {
+    return await runLocked(o);
+  } finally {
+    await release();
+  }
+}
+
+async function runLocked(o: RunOptions): Promise<Job> {
   const dir = jobDir(o.runsDir, o.jobId);
-  const job =
-    (await loadJob(o.runsDir, o.jobId)) ??
-    newJob(o.jobId, { model: o.model, resolution: o.resolution, seconds: o.seconds, shotSeconds: o.shotSeconds });
+  const params = { model: o.model, resolution: o.resolution, seconds: o.seconds, shotSeconds: o.shotSeconds };
+  const stored = await loadJob(o.runsDir, o.jobId);
+  if (stored) assertJobMatches(stored, params);
+  const job = stored ?? newJob(o.jobId, params);
   const store = createJobStore(o.runsDir, job);
   const baseLog = createAttemptLog(o.runsDir, o.jobId);
   const finalPath = join(dir, "final.mp4");
@@ -123,6 +136,7 @@ export async function runJob(o: RunOptions): Promise<Job> {
     halt();
   };
   const rel = (p: string) => p.slice(dir.length + 1);
+  const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
 
   job.state = "running";
   delete job.reason;
@@ -131,6 +145,7 @@ export async function runJob(o: RunOptions): Promise<Job> {
   // A request that was marked in flight but never answered may have been billed: never blind-resend.
   const settleInFlight = (rec: StepRecord, what: string) => {
     if (rec.state === "submitting") {
+      rec.costs.push({ status: "needs_reconcile", cost: "unknown" });
       stop(rec, "needs_reconcile", `${what} was in flight when the previous run ended; check the provider dashboard`);
     }
   };
@@ -217,48 +232,77 @@ export async function runJob(o: RunOptions): Promise<Job> {
           s.attempts++;
           s.state = "submitting";
           await store.save();
-          const cap = capture(baseLog);
-          try {
-            s.providerJobId = await submitVideo(
-              o.client,
-              {
-                model: o.model,
-                prompt: shotPlan.prompt,
-                imageDataUri: images[i % images.length]!,
-                duration: o.shotSeconds,
-                resolution: o.resolution,
-                aspectRatio: "9:16",
-              },
-              cap.log,
-            );
-            s.state = "submitted";
-            await store.save();
-          } catch (e) {
-            if (cap.seen.intent && !isRejection(e)) {
-              stop(s, "needs_reconcile", `submit may have reached the provider: ${msg(e)}`);
+          for (let tries = 1; ; tries++) {
+            const cap = capture(baseLog);
+            try {
+              s.providerJobId = await submitVideo(
+                o.client,
+                {
+                  model: o.model,
+                  prompt: shotPlan.prompt,
+                  imageDataUri: images[i % images.length]!,
+                  duration: o.shotSeconds,
+                  resolution: o.resolution,
+                  aspectRatio: "9:16",
+                },
+                cap.log,
+              );
+              s.state = "submitted";
+              await store.save();
+              break;
+            } catch (e) {
+              if (isRateLimit(e)) {
+                // 429: nothing was created. Back off and retry without burning the shot's one retry.
+                if (tries < MAX_RATE_LIMIT_TRIES) {
+                  await sleep((o.retryBaseMs ?? 1000) * 2 ** (tries - 1));
+                  continue;
+                }
+                s.attempts--;
+                s.state = "pending";
+                s.reason = `rate limited (429) ${tries} times: ${msg(e)}`;
+                notes.push(`shot ${i}: ${s.reason}`);
+                halt();
+                await store.save();
+                return;
+              }
+              if (!cap.seen.intent && (e instanceof NetworkError || (e instanceof HttpError && !isRejection(e)))) {
+                // Catalog lookup failed (5xx/network) before the intent line: nothing was sent, so retry like a 429.
+                if (tries < MAX_RATE_LIMIT_TRIES) {
+                  await sleep((o.retryBaseMs ?? 1000) * 2 ** (tries - 1));
+                  continue;
+                }
+                stop(s, "failed", `catalog unavailable: ${msg(e)}`);
+                await store.save();
+                return;
+              }
+              if (cap.seen.intent && !isRejection(e)) {
+                // 5xx / network / timeout with no provider job id: the provider may have accepted it.
+                s.costs.push(...cap.seen.results);
+                stop(s, "needs_reconcile", `submit may have reached the provider: ${msg(e)}`);
+              } else {
+                // 400/401/402/422...: refused, nothing charged. Not retried: the same request fails the same way.
+                s.costs.push({ status: "rejected", cost: 0 });
+                stop(s, "failed", msg(e));
+              }
               await store.save();
               return;
             }
-            s.costs.push({ status: "rejected", cost: 0 });
-            s.reason = msg(e);
-            s.state = "pending";
-            await store.save();
-            continue;
           }
         }
 
         const id = s.providerJobId;
         let st;
         try {
-          st = await pollVideo(o.client, id, { intervalMs: o.intervalMs, sleep: o.sleep, log: baseLog });
+          st = await pollVideo(o.client, id, { intervalMs: o.intervalMs, sleep, log: baseLog });
         } catch (e) {
+          // The paid job may still be running: keep providerJobId and state "submitted" so a rerun resumes polling.
           notes.push(`shot ${i} (${id}): ${msg(e)}`);
           return;
         }
         if (!s.costs.some((c) => c.providerJobId === id)) s.costs.push({ providerJobId: id, status: st.status, cost: st.cost });
         if (st.status === "completed") {
           try {
-            await downloadVideo(o.client, id, outPath);
+            await downloadVideo(o.client, id, outPath, { log: baseLog, cost: st.cost });
           } catch (e) {
             notes.push(`shot ${i} (${id}) download: ${msg(e)}`);
             await store.save();

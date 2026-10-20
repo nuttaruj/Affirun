@@ -60,7 +60,11 @@ describe("ass", () => {
     expect(t).not.toContain("\n");
     expect(t).toContain("\\N");
     expect(t).toContain("\\{");
-    expect(t.replace(/\\N|\\\{/g, "")).not.toContain("\\");
+    expect(t.replace(/\\N|\\\{|\\\}/g, "")).not.toContain("\\");
+  });
+
+  it("escapes a closing brace as well as an opening one", () => {
+    expect(escapeAss("a}b{c")).toBe("a\\}b\\{c");
   });
 
   it("builds a 720x1280 script", () => {
@@ -85,7 +89,7 @@ describe("compose (no captions)", () => {
 
   it("rejects voice longer than video before rendering", async () => {
     const out = join(dir, "never.mp4");
-    await expect(compose({ clips: clips.slice(0, 3).map((c) => c), voice: voice7, out })).rejects.toBeInstanceOf(TimingError);
+    await expect(compose({ clips, voice: voice7, out })).rejects.toBeInstanceOf(TimingError);
     await expect(stat(out)).rejects.toThrow();
   });
 });
@@ -107,4 +111,33 @@ describe.skipIf(!hasSubtitles)("compose (captions, needs libass)", () => {
     await ff(["-ss", "1", "-i", out, "-frames:v", "1", join(outDir, "caption-frame.png")]);
     expect((await stat(join(outDir, "caption-frame.png"))).size).toBeGreaterThan(1000);
   }, 60_000);
+
+  it("changes the bottom caption region versus the same render without captions", async () => {
+    const plain = join(dir, "plain.mp4");
+    const withCaps = join(dir, "withcaps.mp4");
+    await compose({ clips, voice: voice5, out: plain });
+    await compose({ clips, voice: voice5, captions: [{ start: 0, end: 2.5, text: "สวัสดีครับ สินค้าดีมาก" }], out: withCaps });
+    // Bottom 400 rows (y 880..1280) hold the caption: Alignment 2 with MarginV 220.
+    const region = async (file: string) =>
+      (
+        await execFileP(
+          ffmpegBin(),
+          [
+            "-hide_banner", "-loglevel", "error", "-ss", "1", "-i", file, "-frames:v", "1",
+            "-vf", "crop=720:400:0:880", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+          ],
+          { encoding: "buffer", maxBuffer: 64 * 1024 * 1024 },
+        )
+      ).stdout;
+    const a = await region(plain);
+    const b = await region(withCaps);
+    expect(a.length).toBe(720 * 400 * 3);
+    expect(b.length).toBe(a.length);
+    let differing = 0;
+    for (let i = 0; i < a.length; i += 3) {
+      if (Math.abs(a[i]! - b[i]!) + Math.abs(a[i + 1]! - b[i + 1]!) + Math.abs(a[i + 2]! - b[i + 2]!) > 90) differing++;
+    }
+    // Burned-in text covers hundreds of pixels; encoder noise alone stays far below this.
+    expect(differing).toBeGreaterThan(500);
+  }, 90_000);
 });

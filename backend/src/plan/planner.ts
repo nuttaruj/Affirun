@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { costOf, type AttemptLog } from "../cost.js";
-import type { OpenRouterClient } from "../openrouter/http.js";
+import { isRejection, type OpenRouterClient } from "../openrouter/http.js";
 import { imageToDataUri } from "../openrouter/video.js";
 import {
   DEFAULT_MAX_THAI_CHARS_PER_SECOND,
@@ -12,6 +12,7 @@ import {
 import { CreativePlanSchema, creativePlanJsonSchema, type CreativePlan, type ProductInput } from "./schema.js";
 
 export const PLANNER_MODEL = "google/gemini-3.7-flash";
+export const PLANNER_TIMEOUT_MS = 180_000;
 
 export class PlanError extends Error {
   constructor(readonly reason: string) {
@@ -24,6 +25,8 @@ export interface PlanOptions {
   targetSeconds: number;
   shotSeconds: number;
   maxThaiCharsPerSecond?: number;
+  /** Timeout for the chat call; a slow but successful plan must not look like a lost request. Default 180 s. */
+  timeoutMs?: number;
   log?: AttemptLog;
 }
 
@@ -41,6 +44,9 @@ export async function planClip(
   imagePaths: string[],
   opts: PlanOptions,
 ): Promise<CreativePlan> {
+  if (!(opts.shotSeconds > 0) || opts.targetSeconds % opts.shotSeconds !== 0) {
+    throw new Error(`targetSeconds ${opts.targetSeconds} must be a whole multiple of shotSeconds ${opts.shotSeconds}`);
+  }
   const maxCps = opts.maxThaiCharsPerSecond ?? DEFAULT_MAX_THAI_CHARS_PER_SECOND;
   const pp = { targetSeconds: opts.targetSeconds, shotSeconds: opts.shotSeconds, maxThaiCharsPerSecond: maxCps };
   const uris = await Promise.all(imagePaths.map(imageToDataUri));
@@ -70,12 +76,14 @@ export async function planClip(
 
   let res: ChatResponse;
   try {
-    res = await client.json<ChatResponse>("POST", "/chat/completions", body);
+    res = await client.json<ChatResponse>("POST", "/chat/completions", body, {
+      timeoutMs: opts.timeoutMs ?? PLANNER_TIMEOUT_MS,
+    });
   } catch (e) {
     opts.log?.append({
       type: "result",
       status: "failed",
-      cost: "unknown",
+      cost: isRejection(e) ? 0 : "unknown",
       error: e instanceof Error ? e.message : String(e),
     });
     throw e;

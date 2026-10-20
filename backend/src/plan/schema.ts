@@ -28,8 +28,25 @@ export const CreativePlanSchema = z.object({
 
 export type CreativePlan = z.infer<typeof CreativePlanSchema>;
 
-/** Derived from the zod schema so the two cannot drift; objects carry additionalProperties:false for strict mode. */
-export const creativePlanJsonSchema = z.toJSONSchema(CreativePlanSchema, { target: "draft-7" }) as Record<
-  string,
-  unknown
->;
+type Json = Record<string, unknown>;
+
+/**
+ * Strict structured-output backends accept only a small keyword set. Everything else
+ * ($schema, min/max, minLength, minItems, format ...) is dropped here and stays enforced by zod.
+ */
+export function toStrictSchema(node: Json): Json {
+  const out: Json = {};
+  for (const k of ["type", "enum", "description"] as const) if (k in node) out[k] = node[k];
+  if (Array.isArray(node.required)) out.required = node.required;
+  if (node.properties && typeof node.properties === "object") {
+    out.properties = Object.fromEntries(
+      Object.entries(node.properties as Record<string, Json>).map(([k, v]) => [k, toStrictSchema(v)]),
+    );
+    out.additionalProperties = false;
+  }
+  if (node.items && typeof node.items === "object") out.items = toStrictSchema(node.items as Json);
+  return out;
+}
+
+/** Derived from the zod schema so the two cannot drift. */
+export const creativePlanJsonSchema = toStrictSchema(z.toJSONSchema(CreativePlanSchema, { target: "draft-7" }) as Json);

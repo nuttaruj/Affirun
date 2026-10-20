@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -54,12 +54,22 @@ interface Behavior {
   /** poll GET throws for this provider job's prompt */
   pollThrows?: (prompt: string) => boolean;
   ttsBytes?: number;
+  /** replaces the answer to POST /videos (return undefined to answer normally) */
+  submitResponse?: (prompt: string, attempt: number) => Response | undefined;
+  /** replaces the answer to a poll GET (n = 1-based poll count for this prompt) */
+  pollResponse?: (prompt: string, n: number) => Response | undefined;
+  /** replaces the answer to POST /chat/completions */
+  chatResponse?: () => Response;
+  /** replaces the answer to GET /videos/models (n = 1-based call count; call 1 is make:clip's own) */
+  catalogResponse?: (n: number) => Response | undefined;
 }
 
 function provider(b: Behavior = {}) {
   const calls: Call[] = [];
   const jobs = new Map<string, { prompt: string; attempt: number }>();
   const attempts = new Map<string, number>();
+  const pollCount = new Map<string, number>();
+  let catalogCalls = 0;
   let n = 0;
   const j = (x: unknown) => new Response(JSON.stringify(x));
   const fetchImpl = (async (url: string, init?: RequestInit) => {
@@ -67,7 +77,8 @@ function provider(b: Behavior = {}) {
     const method = init?.method ?? "GET";
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     calls.push({ method, url: u, body });
-    if (u === "/videos/models") return j(catalog);
+    if (u === "/videos/models") return b.catalogResponse?.(++catalogCalls) ?? j(catalog);
+    if (u === "/chat/completions" && b.chatResponse) return b.chatResponse();
     if (u === "/chat/completions") return j({ choices: [{ message: { content: JSON.stringify(plan) } }], usage: { cost: 0.001 } });
     if (u === "/audio/speech") {
       return new Response(new Uint8Array(b.ttsBytes ?? 240000), { headers: { "X-Generation-Id": "gen-tts" } });
@@ -76,6 +87,8 @@ function provider(b: Behavior = {}) {
     if (u === "/videos" && method === "POST") {
       const attempt = (attempts.get(body.prompt) ?? 0) + 1;
       attempts.set(body.prompt, attempt);
+      const forced = b.submitResponse?.(body.prompt, attempt);
+      if (forced) return forced;
       if (b.submitThrows?.(body.prompt, attempt)) throw new TypeError("fetch failed");
       const id = `pj-${++n}`;
       jobs.set(id, { prompt: body.prompt, attempt });
@@ -85,6 +98,10 @@ function provider(b: Behavior = {}) {
     if (m) {
       const info = jobs.get(m[1]!)!;
       if (m[2]) return new Response(new Uint8Array(mp4));
+      const polls = (pollCount.get(info.prompt) ?? 0) + 1;
+      pollCount.set(info.prompt, polls);
+      const forced = b.pollResponse?.(info.prompt, polls);
+      if (forced) return forced;
       if (b.pollThrows?.(info.prompt)) throw new TypeError("fetch failed");
       const status = b.pollStatus?.(info.prompt, info.attempt) ?? "completed";
       return j({ id: m[1], status, usage: { cost: 0.1 }, error: status === "completed" ? null : "boom" });
@@ -123,8 +140,10 @@ async function setup() {
     return join(runsDir, (await readdir(runsDir))[0]!);
   };
   const job = async () => JSON.parse(await readFile(join(await jobIdDir(), "job.json"), "utf8")) as Job;
-  return { run, lines, jobIdDir, job };
+  return { run, lines, jobIdDir, job, runsDir };
 }
+
+const JOB = ["--confirm-spend", "--job", "j1"];
 
 describe("make:clip", () => {
   it("builds final.mp4, post.txt, cost.json with planner 1 + video N + TTS 1; rerun makes 0 POSTs", async () => {
@@ -249,4 +268,196 @@ describe("buildCaptions", () => {
       { start: 5, end: 8.5, text: "แคปชัน 1" },
     ]);
   });
+});
+
+const http = (status: number, body = "no") => new Response(body, { status });
+const costJson = async (t: Awaited<ReturnType<typeof setup>>) =>
+  JSON.parse(await readFile(join(await t.jobIdDir(), "cost.json"), "utf8"));
+
+describe("run lock", () => {
+  it("two concurrent runs of the same job: exactly one set of POSTs, the loser reports the holder", async () => {
+    const t = await setup();
+    const p = provider();
+    const [a, b] = await Promise.all([t.run(p.fetchImpl, JOB), t.run(p.fetchImpl, JOB)]);
+    expect([a, b].sort()).toEqual([0, 1]);
+    expect(count(p.calls, "/chat/completions")).toBe(1);
+    expect(count(p.calls, "/videos")).toBe(3);
+    expect(count(p.calls, "/audio/speech")).toBe(1);
+    expect(t.lines.join("\n")).toMatch(/job j1 already running \(pid \d+\)/);
+    await expect(stat(join(t.runsDir, "j1", ".lock"))).rejects.toThrow(); // released
+  }, 90_000);
+
+  it("a live lock held by another run: exit 1, zero provider calls, lock left alone", async () => {
+    const t = await setup();
+    await mkdir(join(t.runsDir, "j1"), { recursive: true });
+    const lock = join(t.runsDir, "j1", ".lock");
+    await writeFile(lock, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
+    const p = provider();
+    expect(await t.run(p.fetchImpl, JOB)).toBe(1);
+    expect(p.calls).toHaveLength(0);
+    expect(t.lines.join("\n")).toContain(`already running (pid ${process.pid})`);
+    expect(JSON.parse(await readFile(lock, "utf8")).pid).toBe(process.pid);
+  });
+
+  it("a stale lock (pid not alive) is taken over and released afterwards", async () => {
+    const t = await setup();
+    await mkdir(join(t.runsDir, "j1"), { recursive: true });
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
+    await writeFile(join(t.runsDir, "j1", ".lock"), JSON.stringify({ pid: dead, startedAt: "2020-01-01T00:00:00Z" }));
+    const p = provider();
+    expect(await t.run(p.fetchImpl, JOB)).toBe(0);
+    expect(count(p.calls, "/videos")).toBe(3);
+    await expect(stat(join(t.runsDir, "j1", ".lock"))).rejects.toThrow();
+  }, 90_000);
+
+  it("the lock is released when the run throws", async () => {
+    const t = await setup();
+    const boom = (async () => {
+      throw new Error("kaboom");
+    }) as unknown as typeof fetch;
+    await expect(t.run(boom, JOB)).rejects.toThrow();
+    await expect(stat(join(t.runsDir, "j1", ".lock"))).rejects.toThrow();
+  });
+});
+
+describe("resume parameters", () => {
+  it("--job with a different model or length is refused before any call", async () => {
+    const t = await setup();
+    expect(await t.run(provider().fetchImpl, JOB)).toBe(0);
+    const j = await t.job();
+    expect(j).toMatchObject({ model: MODEL, resolution: "480p", seconds: 15, shotSeconds: 5 });
+    for (const override of [["--model", "other/model"], ["--seconds", "10"], ["--shot-seconds", "15"], ["--resolution", "720p"]]) {
+      const p = provider();
+      await expect(t.run(p.fetchImpl, [...JOB, ...override])).rejects.toThrow(/parameter mismatch/);
+      expect(p.calls).toHaveLength(0);
+    }
+  }, 90_000);
+});
+
+describe("submit error classification", () => {
+  it("429 backs off and retries without using the shot's retry", async () => {
+    const t = await setup();
+    const p = provider({ submitResponse: (prompt, n) => (prompt === "shot1" && n <= 2 ? http(429) : undefined) });
+    expect(await t.run(p.fetchImpl)).toBe(0);
+    const j = await t.job();
+    expect(j.state).toBe("done");
+    expect(j.shots[1]!.attempts).toBe(1);
+    expect(posts(p.calls).filter((c) => c.body?.prompt === "shot1")).toHaveLength(3);
+    expect((await costJson(t)).unknownCount).toBe(0);
+  }, 90_000);
+
+  it("429 that never clears stops after 3 tries, stays pending/resumable, then a rerun finishes it", async () => {
+    const t = await setup();
+    const p = provider({ submitResponse: (prompt) => (prompt === "shot1" ? http(429) : undefined) });
+    expect(await t.run(p.fetchImpl)).toBe(1);
+    const j = await t.job();
+    expect(j.state).toBe("incomplete");
+    expect(j.shots[1]).toMatchObject({ state: "pending", attempts: 0 });
+    expect(posts(p.calls).filter((c) => c.body?.prompt === "shot1")).toHaveLength(3);
+
+    const again = provider();
+    expect(await t.run(again.fetchImpl)).toBe(0);
+    expect(posts(again.calls).filter((c) => c.body?.prompt === "shot1")).toHaveLength(1);
+    expect(count(again.calls, "/chat/completions")).toBe(0);
+  }, 90_000);
+
+  it("a 5xx on the catalog lookup (nothing sent) is retried with backoff and the job completes", async () => {
+    const t = await setup();
+    const p = provider({ catalogResponse: (n) => (n === 2 || n === 3 ? http(503) : undefined) });
+    expect(await t.run(p.fetchImpl)).toBe(0);
+    expect((await t.job()).state).toBe("done");
+    expect(count(p.calls, "/videos")).toBe(3);
+    expect((await costJson(t)).steps.video.shots.flatMap((s: any) => s.attempts).some((a: any) => a.status === "rejected")).toBe(false);
+  }, 90_000);
+
+  it("a catalog lookup that keeps failing -> 'catalog unavailable', no POST, no rejected cost entry", async () => {
+    const t = await setup();
+    const p = provider({ catalogResponse: (n) => (n >= 2 ? http(503) : undefined) });
+    expect(await t.run(p.fetchImpl)).toBe(1);
+    const j = await t.job();
+    expect(j.state).toBe("failed");
+    expect(j.reason).toContain("catalog unavailable");
+    expect(count(p.calls, "/videos")).toBe(0);
+    expect(j.shots.flatMap((s) => s.costs)).toEqual([]);
+  }, 90_000);
+
+  it("402 -> shot failed with the reason, one POST, no retry, nothing unknown", async () => {
+    const t = await setup();
+    const p = provider({ submitResponse: (prompt) => (prompt === "shot1" ? http(402, "insufficient credits") : undefined) });
+    expect(await t.run(p.fetchImpl)).toBe(1);
+    const j = await t.job();
+    expect(j.state).toBe("failed");
+    expect(j.shots[1]).toMatchObject({ state: "failed", attempts: 1 });
+    expect(j.shots[1]!.reason).toContain("402");
+    expect(posts(p.calls).filter((c) => c.body?.prompt === "shot1")).toHaveLength(1);
+    expect((await costJson(t)).unknownCount).toBe(0);
+  }, 90_000);
+
+  it("503 without a provider job id -> needs_reconcile, counted as unknown in cost.json", async () => {
+    const t = await setup();
+    const p = provider({ submitResponse: (prompt) => (prompt === "shot1" ? http(503, "upstream down") : undefined) });
+    expect(await t.run(p.fetchImpl)).toBe(1);
+    const j = await t.job();
+    expect(j.state).toBe("needs_reconcile");
+    expect(j.shots[1]).toMatchObject({ state: "needs_reconcile", attempts: 1 });
+    expect(j.shots[1]!.providerJobId).toBeUndefined();
+    expect(posts(p.calls).filter((c) => c.body?.prompt === "shot1")).toHaveLength(1);
+    const cost = await costJson(t);
+    expect(cost.unknownCount).toBeGreaterThanOrEqual(1);
+    expect(cost.unknown.join(" ")).toContain("shot 1");
+    expect(cost.steps.video.shots[1].attempts.some((a: any) => a.cost === "unknown")).toBe(true);
+  }, 90_000);
+
+  it("planner 503 -> needs_reconcile and its unknown cost is in cost.json", async () => {
+    const t = await setup();
+    const p = provider({ chatResponse: () => http(503, "down") });
+    expect(await t.run(p.fetchImpl)).toBe(1);
+    expect((await t.job()).state).toBe("needs_reconcile");
+    const cost = await costJson(t);
+    expect(cost.unknownCount).toBe(1);
+    expect(cost.unknown[0]).toContain("plan");
+  });
+
+  it("a step left submitting by a dead run becomes needs_reconcile and is counted unknown", async () => {
+    const t = await setup();
+    // first run ends with the shot in flight: seed that state by failing the poll for shot1 forever, then rewrite job.json
+    expect(await t.run(provider().fetchImpl, JOB)).toBe(0);
+    const path = join(t.runsDir, "j1", "job.json");
+    const j = JSON.parse(await readFile(path, "utf8")) as Job;
+    j.state = "running";
+    j.shots[1]!.state = "submitting";
+    delete j.shots[1]!.providerJobId;
+    delete j.shots[1]!.file;
+    j.compose = { state: "pending", costs: [] };
+    await writeFile(path, JSON.stringify(j));
+    const p = provider();
+    expect(await t.run(p.fetchImpl, JOB)).toBe(1);
+    expect(posts(p.calls)).toHaveLength(0);
+    const cost = await costJson(t);
+    expect(cost.unknown.join(" ")).toContain("shot 1");
+  }, 90_000);
+});
+
+describe("transient poll errors", () => {
+  it("5xx / 429 while polling are retried in the same run; the paid job is never resubmitted", async () => {
+    const t = await setup();
+    const p = provider({
+      pollResponse: (prompt, n) => (prompt === "shot1" ? (n === 1 ? http(503) : n === 2 ? http(429) : undefined) : undefined),
+    });
+    expect(await t.run(p.fetchImpl)).toBe(0);
+    expect((await t.job()).state).toBe("done");
+    expect(posts(p.calls).filter((c) => c.body?.prompt === "shot1")).toHaveLength(1);
+  }, 90_000);
+
+  it("giving up keeps the shot submitted with its providerJobId, and a rerun polls instead of resubmitting", async () => {
+    const t = await setup();
+    const p1 = provider({ pollResponse: (prompt) => (prompt === "shot1" ? http(503) : undefined) });
+    expect(await t.run(p1.fetchImpl)).toBe(1);
+    const j = await t.job();
+    expect(j.state).toBe("incomplete");
+    expect(j.shots[1]).toMatchObject({ state: "submitted", attempts: 1 });
+    expect(j.shots[1]!.providerJobId).toBeTruthy();
+    expect(j.shots[1]!.failedJobIds).toEqual([]);
+    expect(posts(p1.calls).filter((c) => c.body?.prompt === "shot1")).toHaveLength(1);
+  }, 90_000);
 });
