@@ -1,0 +1,13 @@
+{
+  "shots": [
+    { "prompt": "Vertical 9:16, hands demonstrating opening the bottle, product exactly as in image", "seconds": 5, "action": "เปิดฝาขวด" },
+    { "prompt": "Vertical 9:16, hands demonstrating pouring from the bottle", "seconds": 5, "action": "เทน้ำ" }
+  ],
+  "narration": "ขวดน้ำเก็บอุณหภูมิ เปิดง่าย ใช้มือเดียว",
+  "captions": [
+    { "shotIndex": 0, "text": "เปิดง่ายมือเดียว" },
+    { "shotIndex": 1, "text": "เทสะดวก" }
+  ],
+  "postCaption": "ขวดน้ำเก็บอุณหภูมิ",
+  "hashtags": ["#ขวดน้ำ", "#shopee"]
+}
