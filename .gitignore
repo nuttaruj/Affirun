@@ -1,2 +1,7 @@
 # Local planning documents; review sharing before tracking them in a future repository.
 docs/rolepod/
+backend/.env
+backend/node_modules
+backend/runs
+backend/samples
+.rolepod/
