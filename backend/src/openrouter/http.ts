@@ -22,6 +22,7 @@ export interface ClientOptions {
 export interface OpenRouterClient {
   json<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T>;
   bytes(path: string): Promise<Buffer>;
+  postBytes(path: string, body: unknown): Promise<{ bytes: Buffer; headers: Headers }>;
 }
 
 export function createClient(opts: ClientOptions): OpenRouterClient {
@@ -56,6 +57,10 @@ export function createClient(opts: ClientOptions): OpenRouterClient {
     },
     async bytes(path: string): Promise<Buffer> {
       return Buffer.from(await (await request("GET", path)).arrayBuffer());
+    },
+    async postBytes(path: string, body: unknown) {
+      const res = await request("POST", path, body);
+      return { bytes: Buffer.from(await res.arrayBuffer()), headers: res.headers };
     },
   };
 }
