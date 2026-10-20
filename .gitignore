@@ -5,3 +5,4 @@ backend/node_modules
 backend/runs
 backend/samples
 .rolepod/
+backend/test/.out/
