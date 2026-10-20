@@ -1,0 +1,135 @@
+import { readdir, readFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
+import { loadConfig } from "../src/config.js";
+import { createClient, type FetchLike } from "../src/openrouter/http.js";
+import { assertSupported, estimateCost, isTokenPriced, listVideoModels } from "../src/openrouter/video.js";
+import type { ProductInput } from "../src/plan/schema.js";
+import { jobDir, jobIdFor, loadJob } from "../src/pipeline/job.js";
+import { costReport, runJob } from "../src/pipeline/run.js";
+
+const backendRoot = fileURLToPath(new URL("..", import.meta.url));
+const PLANNER_TTS_ESTIMATE = 0.05;
+
+export interface MakeClipDeps {
+  env?: NodeJS.ProcessEnv;
+  fetchImpl?: FetchLike;
+  runsDir?: string;
+  baseDir?: string;
+  out?: (line: string) => void;
+  sleep?: (ms: number) => Promise<void>;
+  intervalMs?: number;
+  /** false skips burned-in captions (ffmpeg without libass). */
+  captions?: boolean;
+}
+
+async function loadProduct(dir: string): Promise<{ product: ProductInput; images: string[] }> {
+  const p = JSON.parse(await readFile(join(dir, "product.json"), "utf8")) as Partial<ProductInput>;
+  if (!p.title) throw new Error(`${dir}/product.json has no title`);
+  const images = (await readdir(dir))
+    .filter((f) => /^\d+\.(jpe?g|png|webp)$/i.test(f))
+    .sort((a, b) => parseInt(a) - parseInt(b))
+    .map((f) => join(dir, f));
+  if (!images.length) throw new Error(`no image (1.jpg ...) in ${dir}`);
+  return {
+    product: { title: p.title, price: p.price ?? "", details: p.details ?? "", brandSpelling: p.brandSpelling },
+    images,
+  };
+}
+
+const usd = (n: number) => "$" + n.toFixed(4);
+
+export async function main(argv: string[], deps: MakeClipDeps = {}): Promise<number> {
+  const out = deps.out ?? ((l: string) => console.log(l));
+  const { values } = parseArgs({
+    args: argv.filter((a) => a !== "--"),
+    options: {
+      product: { type: "string" },
+      model: { type: "string" },
+      resolution: { type: "string", default: "480p" },
+      seconds: { type: "string", default: "30" },
+      "shot-seconds": { type: "string", default: "5" },
+      job: { type: "string" },
+      concurrency: { type: "string", default: "3" },
+      "confirm-spend": { type: "boolean", default: false },
+    },
+  });
+  if (!values.product || !values.model) {
+    out("usage: make:clip --product samples/<slug> --model <videoModel> [--resolution 480p] [--seconds 30] [--shot-seconds 5] [--job <id>] [--confirm-spend]");
+    return 2;
+  }
+  const seconds = Number(values.seconds);
+  const shotSeconds = Number(values["shot-seconds"]);
+  const concurrency = Number(values.concurrency);
+  const resolution = values.resolution as string;
+  const model = values.model;
+  if (!Number.isInteger(seconds) || !Number.isInteger(shotSeconds) || shotSeconds <= 0 || seconds < shotSeconds || seconds % shotSeconds !== 0) {
+    throw new Error(`--seconds (${values.seconds}) must be a whole multiple of --shot-seconds (${values["shot-seconds"]})`);
+  }
+  if (!Number.isInteger(concurrency) || concurrency < 1) throw new Error(`bad --concurrency ${values.concurrency}`);
+
+  const productDir = resolve(deps.baseDir ?? backendRoot, values.product);
+  const runsDir = deps.runsDir ?? join(backendRoot, "runs");
+  const jobId = values.job ?? jobIdFor({ productDir, model, resolution, seconds, shotSeconds });
+  const shots = seconds / shotSeconds;
+
+  const existing = await loadJob(runsDir, jobId);
+  if (existing?.state === "done" && existsSync(join(jobDir(runsDir, jobId), "final.mp4"))) {
+    out(`job ${jobId} already done: ${join(jobDir(runsDir, jobId), "final.mp4")} (no request sent)`);
+    return 0;
+  }
+
+  const { apiKey } = loadConfig(deps.env ?? process.env, deps.env ? null : undefined);
+  const client = createClient({ apiKey, fetchImpl: deps.fetchImpl });
+  const { product, images } = await loadProduct(productDir);
+  const catalog = await listVideoModels(client);
+  const info = assertSupported(catalog.find((m) => m.id === model), model, shotSeconds, resolution);
+
+  if (!values["confirm-spend"]) {
+    const per = estimateCost(info, shotSeconds, resolution);
+    const video = per === null ? null : per * shots;
+    out(`${model}  ${shots} shots x ${shotSeconds}s @ ${resolution}  video estimate ${video === null ? (isTokenPriced(info) ? "unknown (token-priced)" : "unknown") : usd(video)}`);
+    out(`planner/TTS ~$${PLANNER_TTS_ESTIMATE.toFixed(2)} (estimate)`);
+    out(`total estimate ${video === null ? "incomplete (>= " + usd(PLANNER_TTS_ESTIMATE) + ")" : usd(video + PLANNER_TTS_ESTIMATE)}`);
+    out(`job ${jobId}; no request sent; re-run with --confirm-spend to spend this`);
+    return 0;
+  }
+
+  const job = await runJob({
+    client,
+    runsDir,
+    jobId,
+    product,
+    images,
+    model,
+    resolution,
+    seconds,
+    shotSeconds,
+    concurrency,
+    captions: deps.captions,
+    intervalMs: deps.intervalMs,
+    sleep: deps.sleep,
+    env: deps.env,
+  });
+  const cost = costReport(job);
+  const spent = `${usd(cost.total)}${cost.unknownCount ? ` + ${cost.unknownCount} unknown (${cost.unknown.join(", ")})` : ""}`;
+  const dir = jobDir(runsDir, jobId);
+  if (job.state === "done") {
+    out(`job ${jobId} done: ${join(dir, "final.mp4")}  post: ${join(dir, "post.txt")}  cost ${spent}`);
+    return 0;
+  }
+  out(`job ${jobId} ${job.state}: ${job.reason ?? ""}  cost ${spent}  (${join(dir, "job.json")})`);
+  return 1;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main(process.argv.slice(2)).then(
+    (code) => process.exit(code),
+    (e) => {
+      console.error(e instanceof Error ? e.message : String(e));
+      process.exit(1);
+    },
+  );
+}

@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "check:ffmpeg": "tsx scripts/check-ffmpeg.ts",
+    "make:clip": "tsx scripts/make-clip.ts",
     "probe:video": "tsx scripts/probe-video.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
