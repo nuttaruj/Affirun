@@ -1,4 +1,5 @@
-import { getJob, getVideo, listJobs, markClipped, putJob } from "../../lib/db";
+import { getJob, getVideo, listJobs, markClipped, putJob, putVideo } from "../../lib/db";
+import type { OverlayRenderer } from "../../lib/overlay/render";
 import { estimate, type Estimate } from "../../lib/clip/cost";
 import { isClipJob, type ClipJob, type JobState, type ClipProgress, type ClipResult } from "../../lib/clip/job";
 import { ClipRefusedError, recoverJobs as engineRecover, resumeJobs as engineResume, runClip as engineRun, type ClipDeps } from "../../lib/clip/run";
@@ -37,6 +38,8 @@ export interface ClipEnv {
   fetchImpl?: typeof fetch;
   /** Extra engine deps (sleep, intervals, clock); tests only. */
   engine?: Partial<ClipDeps>;
+  /** Burns the text into a finished clip; tests inject a fake (jsdom has no WebCodecs). Default: the mediabunny renderer, loaded on first use. */
+  renderOverlay?: OverlayRenderer;
   download: (opts: { url: string; filename: string; conflictAction?: "uniquify"; saveAs?: boolean }) => Promise<unknown>;
   createObjectURL?: (b: Blob) => string;
   revokeObjectURL?: (u: string) => void;
@@ -50,6 +53,11 @@ export const downloadName = (itemId: string, now: Date = new Date()) => {
   const safe = itemId.replace(/[^A-Za-z0-9_-]/g, "_");
   return `Affirun/${safe === "" ? `clip-${now.getTime()}` : safe}.mp4`;
 };
+
+export const OVERLAY_FAILED_TEXT = "ใส่ตัวหนังสือไม่สำเร็จ ได้คลิปไม่มีตัวหนังสือ";
+
+/** Id of the clip-with-text record of a job. */
+export const overlayVideoId = (jobId: string) => `${jobId}:overlay`;
 
 export const NEEDS_RECONCILE_TEXT = "ส่งคำขอแล้วแต่ไม่รู้ผล — ตรวจในหน้า provider ก่อน; ระบบจะไม่ส่งซ้ำเอง";
 
@@ -71,6 +79,7 @@ export function createClipController(env: ClipEnv) {
   const runClip = env.runClip ?? engineRun;
   const resumeJobs = env.resumeJobs ?? engineResume;
   const recoverJobs = env.recoverJobs ?? engineRecover;
+  const renderOverlay: OverlayRenderer = env.renderOverlay ?? (async (req) => (await import("../../lib/overlay/render")).renderOverlay(req));
   const mkUrl = env.createObjectURL ?? ((b: Blob) => URL.createObjectURL(b));
   const rmUrl = env.revokeObjectURL ?? ((u: string) => URL.revokeObjectURL(u));
   const views = new Map<string, ClipView>();
@@ -121,6 +130,7 @@ export function createClipController(env: ClipEnv) {
         // The clip exists; a missing product row only means no cooldown mark.
       }
       set({ productId, itemId, jobId: r.jobId, phase: "done", message: STATE_TEXT.done!, seconds: r.seconds, costUsd: r.costUsd, blobUrl: mkUrl(r.blob), caption: r.caption, hashtags: r.hashtags, ...(r.reason ? { reason: r.reason } : {}) });
+      await addOverlay(productId, itemId, r.jobId, r.blob);
       await autoDownload(productId, itemId, r.jobId);
       return;
     }
@@ -143,6 +153,40 @@ export function createClipController(env: ClipEnv) {
 
   const dlOpts = (url: string, itemId: string) => ({ url, filename: downloadName(itemId, env.engine?.now?.()), conflictAction: "uniquify" as const, saveAs: false });
 
+  /**
+   * Text on a clip that has just reached done. The raw clip is already stored and shown; on success the view switches to a second,
+   * stored clip with the text, and that is the one downloaded. On any failure the raw clip stays and the reason says so.
+   * Runs locally: no request is made. Skipped for "none", for a plan without overlay, and for a clip already downloaded.
+   */
+  async function addOverlay(productId: string, itemId: string, jobId: string, raw: Blob): Promise<void> {
+    let job: Awaited<ReturnType<typeof getJob>>;
+    try {
+      job = await getJob(env.db, jobId);
+    } catch {
+      return;
+    }
+    if (!job || !isClipJob(job) || job.downloadedAt) return;
+    const textStyle = job.style?.text;
+    const overlay = job.plan?.overlay;
+    if (!textStyle || textStyle === "none" || !overlay) return;
+    const shown = views.get(productId);
+    if (!shown || shown.jobId !== jobId) return;
+    set({ ...shown, message: "กำลังใส่ตัวหนังสือ" });
+    try {
+      const out = await renderOverlay({ blob: raw, overlay, textStyle });
+      const id = overlayVideoId(jobId);
+      await putVideo(env.db, { id, jobId, blob: out, createdAt: (env.engine?.now?.() ?? new Date()).toISOString() });
+      await putJob(env.db, { ...job, overlayVideoId: id });
+      const cur = views.get(productId);
+      if (disposed || !cur || cur.jobId !== jobId) return;
+      dropUrl(cur);
+      set({ ...cur, message: STATE_TEXT.done!, blobUrl: mkUrl(out) });
+    } catch {
+      const cur = views.get(productId);
+      if (cur && cur.jobId === jobId) set({ ...cur, message: STATE_TEXT.done!, reason: cur.reason ? `${cur.reason} · ${OVERLAY_FAILED_TEXT}` : OVERLAY_FAILED_TEXT });
+    }
+  }
+
   /** A clip that has just reached done is saved to Downloads once; downloadedAt on the job stops a resume or reopen from doing it again. */
   async function autoDownload(productId: string, itemId: string, jobId: string): Promise<void> {
     const v = views.get(productId);
@@ -158,7 +202,8 @@ export function createClipController(env: ClipEnv) {
       await env.download(dlOpts(v.blobUrl, itemId));
     } catch (e) {
       // The clip stays in IndexedDB; the button can try again.
-      set({ ...v, reason: `ดาวน์โหลดอัตโนมัติไม่สำเร็จ: ${e instanceof Error ? e.message : "ไม่ทราบสาเหตุ"} (คลิปยังอยู่ในเครื่อง กด ดาวน์โหลดซ้ำ)` });
+      const failed = `ดาวน์โหลดอัตโนมัติไม่สำเร็จ: ${e instanceof Error ? e.message : "ไม่ทราบสาเหตุ"} (คลิปยังอยู่ในเครื่อง กด ดาวน์โหลดซ้ำ)`;
+      set({ ...v, reason: v.reason ? `${v.reason} · ${failed}` : failed });
       return;
     }
     try {
@@ -213,8 +258,16 @@ export function createClipController(env: ClipEnv) {
           else if (j.state === "needs_reconcile") await settle(j.productId, j.itemId, { jobId: j.id, state: j.state, seconds: j.seconds, costUsd: j.costUsd, costEstimated: true, reason: j.reason });
           else if (j.state === "failed") await settle(j.productId, j.itemId, { jobId: j.id, state: "failed", seconds: j.seconds, costUsd: j.costUsd, costEstimated: true, reason: j.reason });
           else if (j.state === "done") {
-            const vid = await getVideo(env.db, j.id);
-            if (vid && !disposed) set({ ...base, phase: "done", message: STATE_TEXT.done!, blobUrl: mkUrl(vid.blob), caption: j.plan?.postCaption, hashtags: j.plan?.hashtags, ...(j.reason ? { reason: j.reason } : {}) });
+            // The clip with text is the one to show and re-download; the raw one is the fallback.
+            const vid = (j.overlayVideoId ? await getVideo(env.db, j.overlayVideoId) : undefined) ?? (await getVideo(env.db, j.id));
+            if (vid && !disposed) {
+              set({ ...base, phase: "done", message: STATE_TEXT.done!, blobUrl: mkUrl(vid.blob), caption: j.plan?.postCaption, hashtags: j.plan?.hashtags, ...(j.reason ? { reason: j.reason } : {}) });
+              // A render cut short by a closed panel left a raw clip, no text and no download: try once more, then download whichever clip we end up with.
+              if (!j.downloadedAt && !j.overlayVideoId && j.style && j.style.text !== "none" && j.plan?.overlay) {
+                await addOverlay(j.productId, j.itemId, j.id, vid.blob);
+                await autoDownload(j.productId, j.itemId, j.id);
+              }
+            }
           }
         }
         const results = await resumeJobs(await deps({ onProgress: (p) => {
@@ -346,6 +399,7 @@ export function createClipController(env: ClipEnv) {
         if (v.jobId) {
           const tx = env.db.transaction("videos", "readwrite");
           tx.objectStore("videos").delete(v.jobId);
+          tx.objectStore("videos").delete(overlayVideoId(v.jobId));
           await new Promise<void>((res, rej) => {
             tx.oncomplete = () => res();
             tx.onerror = () => rej(tx.error ?? new Error("delete failed"));

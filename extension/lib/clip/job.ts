@@ -33,6 +33,8 @@ export interface ClipJob extends Job {
   reason?: string;
   /** Id of the VideoRecord (equals the job id) once done. */
   videoId?: string;
+  /** Id of the second VideoRecord: the clip with the text burned in. The raw clip (`videoId`) is always kept. Absent when no text was added or it failed. */
+  overlayVideoId?: string;
   /** Absent = gemini. An openrouter job has one segment; its `interactionId` is the OpenRouter video job id. */
   provider?: "openrouter";
   /** OpenRouter video model id (never a key). */
