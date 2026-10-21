@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { DEFAULT_PAGES, MAX_PAGES, clampPages } from "../../lib/collector";
-import { listProducts, openDb, upsertProducts } from "../../lib/db";
-import { CATEGORIES, STOP_TEXT, type CollectRequest, type CollectResponse, type PageMessage } from "../../lib/messages";
+import { listProducts, openDb } from "../../lib/db";
+import type { CapturedMessage } from "../../lib/messages";
 import { select, type Ranked } from "../../lib/research/score";
 import { isShopeeImageUrl } from "../../lib/research/shopee";
 import { createOpenRouterClient } from "../../lib/openrouter/http";
@@ -20,7 +19,7 @@ import {
   testGeminiKey,
   type Provider,
 } from "../../lib/settings";
-import { createPageSink } from "../../lib/sink";
+import { getRoundStart, resetRound } from "../../lib/sink";
 import { CLIP_LENGTHS, confirmText, createClipController, fmtUsd, type ClipController } from "./clips";
 import type { Product } from "../../lib/research/shopee";
 
@@ -32,26 +31,26 @@ async function findShopeeTab(): Promise<number | null> {
 let dbPromise: Promise<IDBDatabase> | null = null;
 const getDb = () => (dbPromise ??= openDb());
 
-async function rank(catId: number | null): Promise<Ranked[]> {
+async function rank(): Promise<{ rows: Ranked[]; roundCount: number; lastAt: string | null }> {
   const all = await listProducts(await getDb());
-  return select(all, { top: 10, ...(catId !== null ? { catId } : {}) });
+  const start = await getRoundStart(chrome.storage.session);
+  const inRound = start === null ? [] : all.filter((p) => p.lastSeenAt >= start);
+  const lastAt = inRound.reduce<string | null>((m, p) => (m === null || p.lastSeenAt > m ? p.lastSeenAt : m), null);
+  return { rows: select(all, { top: 10 }), roundCount: inRound.length, lastAt };
 }
 
 export function App() {
   const [geminiKey, setKey] = useState("");
   const [keyStatus, setKeyStatus] = useState("");
-  const [pages, setPages] = useState(DEFAULT_PAGES);
-  const [collecting, setCollecting] = useState(false);
-  const tabRef = useRef<number | null>(null);
-  const sinkRef = useRef<ReturnType<typeof createPageSink> | null>(null);
-  const [cat, setCat] = useState("");
   const [status, setStatus] = useState("");
-  const [busy, setBusy] = useState(false);
   const [rows, setRows] = useState<Ranked[]>([]);
-  const catId = cat === "" ? null : Number(cat);
+  const [roundCount, setRoundCount] = useState(0);
+  const [lastAt, setLastAt] = useState<string | null>(null);
+  const [hasTab, setHasTab] = useState<boolean | null>(null);
   const [, setTick] = useState(0);
   const [dialog, setDialog] = useState<{ product: Product; seconds: number } | null>(null);
   const clipsRef = useRef<ClipController | null>(null);
+  const reloadRef = useRef<() => void>(() => undefined);
   const [provider, setProviderState] = useState<Provider>("gemini");
   const [orKey, setOrKey] = useState("");
   const [orModel, setOrModel] = useState("");
@@ -65,14 +64,34 @@ export function App() {
     void getProvider().then(setProviderState);
     void getOpenRouterKey().then(setOrKey);
     void getOpenRouterModel().then(setOrModel);
-    const onMsg = (m: PageMessage, sender: chrome.runtime.MessageSender, sendResponse: (r: { ok: boolean }) => void) => {
-      if (sender.id !== chrome.runtime.id || m?.type !== "affirun:page" || !sinkRef.current) return false;
-      setStatus(`กำลังเก็บหน้า ${m.page}/${m.total} ...`);
-      void sinkRef.current.push(m.page, m.items).then((ok) => sendResponse({ ok }), () => sendResponse({ ok: false }));
-      return true;
+    const reload = () => {
+      void rank().then(
+        (r) => {
+          setRows(r.rows);
+          setRoundCount(r.roundCount);
+          setLastAt(r.lastAt);
+          setStatus("");
+        },
+        () => setStatus("อ่านรายการสินค้าที่บันทึกไว้ไม่สำเร็จ"),
+      );
     };
+    const checkTab = () => void findShopeeTab().then((id) => setHasTab(id !== null), () => setHasTab(null));
+    const onMsg = (m: CapturedMessage, sender: chrome.runtime.MessageSender) => {
+      if (sender.id !== chrome.runtime.id || m?.type !== "captured") return false;
+      reload();
+      return false;
+    };
+    reloadRef.current = reload;
+    reload();
+    checkTab();
     chrome.runtime.onMessage.addListener(onMsg);
-    return () => chrome.runtime.onMessage.removeListener(onMsg);
+    chrome.tabs.onUpdated.addListener(checkTab);
+    chrome.tabs.onRemoved.addListener(checkTab);
+    return () => {
+      chrome.runtime.onMessage.removeListener(onMsg);
+      chrome.tabs.onUpdated.removeListener(checkTab);
+      chrome.tabs.onRemoved.removeListener(checkTab);
+    };
   }, []);
 
   // Clips: resume saved jobs once when the panel opens; Blob URLs are revoked when it closes.
@@ -96,11 +115,6 @@ export function App() {
       clipsRef.current = null;
     };
   }, []);
-
-  // The list survives closing and reopening the panel: it is read back from IndexedDB, not kept in memory.
-  useEffect(() => {
-    void rank(catId).then(setRows, () => setStatus("อ่านรายการสินค้าที่บันทึกไว้ไม่สำเร็จ"));
-  }, [catId]);
 
   const saveKey = async () => {
     await setGeminiKey(geminiKey);
@@ -154,51 +168,9 @@ export function App() {
 
   const openDialog = (product: Product) => setDialog({ product, seconds: provider === "openrouter" ? (orDurations[0] ?? 0) : 20 });
 
-  const run = async () => {
-    setBusy(true);
-    setCollecting(true);
-    try {
-      const tabId = await findShopeeTab();
-      if (tabId === null) {
-        setStatus("ไม่พบแท็บ affiliate.shopee.co.th กรุณาเปิดและเข้าสู่ระบบก่อน แล้วกดเก็บสินค้าอีกครั้ง");
-        return;
-      }
-      tabRef.current = tabId;
-      const db = await getDb();
-      const sink = createPageSink((products) => upsertProducts(db, products));
-      sinkRef.current = sink;
-      setStatus("กำลังเริ่มเก็บ...");
-      const req: CollectRequest = { type: "affirun:collect", catId, pages: clampPages(pages) };
-      let resp: CollectResponse | undefined;
-      try {
-        resp = (await chrome.tabs.sendMessage(tabId, req)) as CollectResponse | undefined;
-      } catch {
-        setStatus("ติดต่อหน้า Shopee ไม่ได้ ลองรีเฟรชแท็บนั้นแล้วกดใหม่");
-        return;
-      }
-      if (!resp?.ok) {
-        setStatus(resp && "error" in resp && resp.error === "already running" ? "กำลังเก็บอยู่แล้ว" : "เก็บสินค้าไม่สำเร็จ");
-        return;
-      }
-      const { result } = resp;
-      const { saved, skipped, pagesSaved, failed } = sink.result;
-      let note = `${STOP_TEXT[result.stopped]}${result.detail ? ` (${result.detail})` : ""} · เก็บ ${result.pages} หน้า · บันทึก ${saved} ข้าม ${skipped}`;
-      if (failed) note = `บันทึกหน้า ${failed.page} ไม่สำเร็จ · หน้าก่อนหน้า (${pagesSaved} หน้า) บันทึกแล้ว`;
-      setStatus(note);
-      if (pagesSaved > 0) setRows(await rank(catId));
-    } catch (e) {
-      setStatus(e instanceof RangeError ? "จำนวนหน้าไม่ถูกต้อง" : "เก็บสินค้าไม่สำเร็จ");
-    } finally {
-      sinkRef.current = null;
-      tabRef.current = null;
-      setCollecting(false);
-      setBusy(false);
-    }
-  };
-
-  const cancel = () => {
-    if (tabRef.current !== null) void chrome.tabs.sendMessage(tabRef.current, { type: "affirun:cancel" }).catch(() => undefined);
-    setStatus("กำลังหยุดหลังหน้าปัจจุบัน...");
+  const newRound = async () => {
+    await resetRound(chrome.storage.session);
+    reloadRef.current();
   };
 
   const clips = clipsRef.current;
@@ -251,38 +223,13 @@ export function App() {
           </div>
         )}
       </fieldset>
-      <p>
-        <label>
-          หมวด{" "}
-          <select value={cat} onChange={(e) => setCat(e.target.value)}>
-            {CATEGORIES.map((c) => (
-              <option key={c.id ?? "all"} value={c.id ?? ""}>
-                {c.name}
-              </option>
-            ))}
-          </select>
-        </label>{" "}
-        <label>
-          จำนวนหน้า{" "}
-          <input
-            type="number"
-            min={1}
-            max={MAX_PAGES}
-            value={pages}
-            style={{ width: 48 }}
-            onChange={(e) => {
-              const n = Number(e.target.value);
-              setPages(Number.isFinite(n) ? clampPages(n) : DEFAULT_PAGES);
-            }}
-          />
-        </label>{" "}
-        <button disabled={busy} onClick={() => void run()}>
-          เก็บสินค้า
-        </button>{" "}
-        <button disabled={!collecting} onClick={cancel}>
-          หยุด
-        </button>
+      <p>เปิดหน้าข้อเสนอผลิตภัณฑ์ แล้วเลื่อนหรือเปลี่ยนหมวด ระบบจะเก็บสินค้าที่หน้านั้นโหลดมาให้เอง (แม้ปิดแผงนี้)</p>
+      {hasTab === false && <p role="alert">ไม่พบแท็บ affiliate.shopee.co.th กรุณาเปิดและเข้าสู่ระบบก่อน</p>}
+      <p role="status">
+        เก็บแล้ว {roundCount} ตัวในรอบนี้{lastAt ? ` · เก็บล่าสุด ${new Date(lastAt).toLocaleTimeString("th-TH")}` : ""}{" "}
+        <button onClick={() => void newRound()}>เริ่มรอบใหม่</button>
       </p>
+      {hasTab && roundCount === 0 && <p>ยังไม่พบข้อมูลสินค้าจากหน้านี้</p>}
       <p role="status">{status}</p>
       {rows.length > 0 && (
         <table>

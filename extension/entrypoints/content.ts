@@ -1,45 +1,22 @@
-import { collect } from "../lib/collector";
-import type { CollectRequest, CollectResponse, PageMessage, PageReply } from "../lib/messages";
+import { parseCaptureMessage } from "../lib/capture";
+import type { CaptureMessage } from "../lib/messages";
 
-// Runs on the affiliate page with the owner's session. It never touches cookies or the API key;
-// each page of raw items goes to the side panel, which stores it in IndexedDB. There is no backend.
+// Isolated world on the affiliate page. It forwards validated page captures to the background.
+// It holds no key, makes no request to Shopee, and treats every window message as untrusted.
 export default defineContentScript({
   matches: ["https://affiliate.shopee.co.th/*"],
+  // Same start time as the MAIN script, so a list response that arrives before idle is not lost.
+  runAt: "document_start",
   main() {
-    let running: AbortController | null = null;
-    chrome.runtime.onMessage.addListener((msg: CollectRequest | { type: "affirun:cancel" }, sender, sendResponse: (r: CollectResponse) => void) => {
-      if (sender.id !== chrome.runtime.id) return false;
-      if (msg?.type === "affirun:cancel") {
-        running?.abort();
-        return false;
+    window.addEventListener("message", (ev) => {
+      const page = parseCaptureMessage(ev, window, window);
+      if (!page) return;
+      const msg: CaptureMessage = { type: "capture", items: page.items, listParams: page.listParams };
+      try {
+        void chrome.runtime.sendMessage(msg).catch(() => undefined);
+      } catch {
+        /* extension reloaded */
       }
-      if (msg?.type !== "affirun:collect") return false;
-      if (running) {
-        sendResponse({ ok: false, error: "already running" });
-        return false;
-      }
-      const ctl = new AbortController();
-      running = ctl;
-      collect({
-        catId: msg.catId,
-        pages: msg.pages,
-        signal: ctl.signal,
-        onPage: async (items, page) => {
-          const m: PageMessage = { type: "affirun:page", page, total: msg.pages, items };
-          try {
-            const reply = (await chrome.runtime.sendMessage(m)) as PageReply | undefined;
-            return reply?.ok === true;
-          } catch {
-            return false;
-          }
-        },
-      }).then(
-        (result) => sendResponse({ ok: true, result: { ...result, items: [] } }),
-        () => sendResponse({ ok: false, error: "collect failed" }),
-      ).finally(() => {
-        running = null;
-      });
-      return true;
     });
   },
 });
