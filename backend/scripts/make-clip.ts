@@ -4,8 +4,8 @@ import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { loadConfig } from "../src/config.js";
-import { createClient, type FetchLike } from "../src/openrouter/http.js";
-import { assertAudioCapable, assertSupported, estimateCost, isTokenPriced, listVideoModels } from "../src/openrouter/video.js";
+import type { FetchLike } from "../src/openrouter/http.js";
+import { assertCapable, createProvider, PROVIDER_NAMES, type ProviderName, type VideoEstimate } from "../src/providers/index.js";
 import type { ProductInput } from "../src/plan/schema.js";
 import { assertJobMatches, JobLockedError, jobDir, jobIdFor, loadJob, lockHolder, type JobMode } from "../src/pipeline/job.js";
 import { costReport, runJob } from "../src/pipeline/run.js";
@@ -48,6 +48,7 @@ export async function main(argv: string[], deps: MakeClipDeps = {}): Promise<num
     options: {
       product: { type: "string" },
       model: { type: "string" },
+      provider: { type: "string", default: "gemini" },
       mode: { type: "string", default: "full" },
       resolution: { type: "string" },
       seconds: { type: "string" },
@@ -58,10 +59,12 @@ export async function main(argv: string[], deps: MakeClipDeps = {}): Promise<num
     },
   });
   if (!values.product || !values.model) {
-    out("usage: make:clip --product samples/<slug> --model <videoModel> [--mode full|compose] [--resolution 720p|480p] [--seconds 8|30] [--shot-seconds 5, compose only] [--job <id>] [--confirm-spend]");
+    out("usage: make:clip --product samples/<slug> --model <videoModel> [--provider gemini|openrouter] [--mode full|compose] [--resolution 720p|480p] [--seconds 8|30] [--shot-seconds 5, compose only] [--job <id>] [--confirm-spend]");
     return 2;
   }
   if (values.mode !== "full" && values.mode !== "compose") throw new Error(`bad --mode ${values.mode} (full or compose)`);
+  const provider = values.provider as ProviderName;
+  if (!PROVIDER_NAMES.includes(provider)) throw new Error(`bad --provider ${values.provider} (gemini or openrouter)`);
   const mode: JobMode = values.mode;
   const full = mode === "full";
   const seconds = Number(values.seconds ?? (full ? "8" : "30"));
@@ -78,11 +81,11 @@ export async function main(argv: string[], deps: MakeClipDeps = {}): Promise<num
 
   const productDir = resolve(deps.baseDir ?? backendRoot, values.product);
   const runsDir = deps.runsDir ?? join(backendRoot, "runs");
-  const jobId = values.job ?? jobIdFor({ productDir, mode, model, resolution, seconds, shotSeconds });
+  const jobId = values.job ?? jobIdFor({ productDir, mode, provider, model, resolution, seconds, shotSeconds });
   const shots = seconds / shotSeconds;
 
   const existing = await loadJob(runsDir, jobId);
-  if (existing) assertJobMatches(existing, { mode, model, resolution, seconds, shotSeconds });
+  if (existing) assertJobMatches(existing, { mode, provider, model, resolution, seconds, shotSeconds });
   if (values["confirm-spend"]) {
     // Fail fast before any provider call; runJob's exclusive lock is the real guard.
     const holder = await lockHolder(runsDir, jobId);
@@ -96,25 +99,26 @@ export async function main(argv: string[], deps: MakeClipDeps = {}): Promise<num
     return 0;
   }
 
-  const { apiKey } = loadConfig(deps.env ?? process.env, deps.env ? null : undefined);
-  const client = createClient({ apiKey, fetchImpl: deps.fetchImpl });
+  const { apiKey } = loadConfig(provider, deps.env ?? process.env, deps.env ? null : undefined);
+  const prov = createProvider(provider, { apiKey, fetchImpl: deps.fetchImpl });
   const { product, images } = await loadProduct(productDir);
-  const catalog = await listVideoModels(client);
-  const info = assertSupported(catalog.find((m) => m.id === model), model, shotSeconds, resolution);
-  if (full) assertAudioCapable(info);
+  assertCapable(await prov.video.capabilities(model), model, shotSeconds, resolution, full);
+  const unknownEst = (e: VideoEstimate, audio: boolean) =>
+    e.unknownReason === "token-priced" ? "unknown (token-priced)" : audio ? "unknown (no audio price)" : "unknown";
 
   if (!values["confirm-spend"] && full) {
-    const est = estimateCost(info, seconds, resolution, { audio: true });
-    out(`${model}  full mode 1 clip x ${seconds}s @ ${resolution} with audio  video estimate ${est === null ? (isTokenPriced(info) ? "unknown (token-priced)" : "unknown (no audio price)") : usd(est)}`);
+    const e = await prov.video.estimate(model, seconds, resolution, { audio: true });
+    const est = e.usd;
+    out(`${model}  full mode 1 clip x ${seconds}s @ ${resolution} with audio  video estimate ${est === null ? unknownEst(e, true) : usd(est)}`);
     out(`planner ~$${PLANNER_TTS_ESTIMATE.toFixed(2)} (estimate; no TTS in full mode)`);
     out(`total estimate ${est === null ? "incomplete (>= " + usd(PLANNER_TTS_ESTIMATE) + ")" : usd(est + PLANNER_TTS_ESTIMATE)}`);
     out(`job ${jobId}; no request sent; re-run with --confirm-spend to spend this`);
     return 0;
   }
   if (!values["confirm-spend"]) {
-    const per = estimateCost(info, shotSeconds, resolution);
-    const video = per === null ? null : per * shots;
-    out(`${model}  ${shots} shots x ${shotSeconds}s @ ${resolution}  video estimate ${video === null ? (isTokenPriced(info) ? "unknown (token-priced)" : "unknown") : usd(video)}`);
+    const e = await prov.video.estimate(model, shotSeconds, resolution, { audio: false });
+    const video = e.usd === null ? null : e.usd * shots;
+    out(`${model}  ${shots} shots x ${shotSeconds}s @ ${resolution}  video estimate ${video === null ? unknownEst(e, false) : usd(video)}`);
     out(`planner/TTS ~$${PLANNER_TTS_ESTIMATE.toFixed(2)} (estimate)`);
     out(`total estimate ${video === null ? "incomplete (>= " + usd(PLANNER_TTS_ESTIMATE) + ")" : usd(video + PLANNER_TTS_ESTIMATE)}`);
     out(`job ${jobId}; no request sent; re-run with --confirm-spend to spend this`);
@@ -124,7 +128,7 @@ export async function main(argv: string[], deps: MakeClipDeps = {}): Promise<num
   let job;
   try {
     job = await runJob({
-      client,
+      provider: prov,
       runsDir,
       jobId,
       mode,

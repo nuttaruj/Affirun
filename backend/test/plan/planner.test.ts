@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import { createAttemptLog } from "../../src/cost.js";
 import { createClient, NetworkError } from "../../src/openrouter/http.js";
+import { createOpenRouterChat } from "../../src/providers/openrouter.js";
 import { planClip, planFull, PlanError } from "../../src/plan/planner.js";
 import type { ProductInput } from "../../src/plan/schema.js";
 import valid from "../fixtures/plan-valid.json" with { type: "json" };
@@ -25,7 +26,7 @@ function run(content: unknown, p: ProductInput = product, o: Record<string, unkn
     const text = typeof content === "string" ? content : JSON.stringify(content);
     return new Response(JSON.stringify({ choices: [{ message: { content: text } }], usage: { cost: 0.002 } }));
   }) as typeof fetch;
-  const p2 = planClip(createClient({ apiKey: KEY, fetchImpl }), p, [img], { ...opts, ...o });
+  const p2 = planClip(createOpenRouterChat(createClient({ apiKey: KEY, fetchImpl })), p, [img], { ...opts, ...o });
   return { bodies, p2 };
 }
 
@@ -121,12 +122,12 @@ describe("planClip", () => {
       }) as typeof fetch;
 
     it("a plan slower than the client's JSON timeout still succeeds (planner has its own timeout)", async () => {
-      const client = createClient({ apiKey: KEY, fetchImpl: slow(80), timeoutMs: 20 });
+      const client = createOpenRouterChat(createClient({ apiKey: KEY, fetchImpl: slow(80), timeoutMs: 20 }));
       expect(await planClip(client, product, [img], opts)).toEqual(valid);
     });
 
     it("the planner timeout is configurable and a miss is a network-class error", async () => {
-      const client = createClient({ apiKey: KEY, fetchImpl: slow(200), timeoutMs: 20 });
+      const client = createOpenRouterChat(createClient({ apiKey: KEY, fetchImpl: slow(200), timeoutMs: 20 }));
       await expect(planClip(client, product, [img], { ...opts, timeoutMs: 30 })).rejects.toBeInstanceOf(NetworkError);
     });
   });
@@ -152,7 +153,7 @@ describe("planFull", () => {
       bodies.push(JSON.parse(String(init!.body)));
       return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(content) } }], usage: { cost: 0.002 } }));
     }) as typeof fetch;
-    return { bodies, p: planFull(createClient({ apiKey: KEY, fetchImpl }), product, [img], { seconds: 8, ...o }) };
+    return { bodies, p: planFull(createOpenRouterChat(createClient({ apiKey: KEY, fetchImpl })), product, [img], { seconds: 8, ...o }) };
   };
 
   it("returns the plan from exactly one call with the full_plan schema", async () => {

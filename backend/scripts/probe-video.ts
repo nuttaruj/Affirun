@@ -6,18 +6,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import { loadConfig } from "../src/config.js";
 import { createAttemptLog, type Cost } from "../src/cost.js";
-import { createClient, type FetchLike } from "../src/openrouter/http.js";
-import {
-  assertAudioCapable,
-  assertSupported,
-  downloadVideo,
-  estimateCost,
-  imageToDataUri,
-  isTokenPriced,
-  listVideoModels,
-  pollVideo,
-  submitVideo,
-} from "../src/openrouter/video.js";
+import type { FetchLike } from "../src/openrouter/http.js";
+import { imageToDataUri } from "../src/openrouter/video.js";
+import { assertCapable, createProvider, PROVIDER_NAMES, type ProviderName } from "../src/providers/index.js";
 
 const execFileP = promisify(execFile);
 const backendRoot = fileURLToPath(new URL("..", import.meta.url));
@@ -77,6 +68,7 @@ export async function main(argv: string[], deps: ProbeDeps = {}): Promise<number
     options: {
       product: { type: "string" },
       models: { type: "string" },
+      provider: { type: "string", default: "gemini" },
       resolution: { type: "string", default: "480p" },
       duration: { type: "string", default: "5" },
       audio: { type: "boolean", default: false },
@@ -85,7 +77,7 @@ export async function main(argv: string[], deps: ProbeDeps = {}): Promise<number
     },
   });
   if (!values.product || !values.models) {
-    out("usage: probe:video --product samples/<slug> --models <id,id> [--resolution 480p] [--duration 5] [--audio] [--prompt-file <file>] [--confirm-spend]");
+    out("usage: probe:video --product samples/<slug> --models <id,id> [--provider gemini|openrouter] [--resolution 480p] [--duration 5] [--audio] [--prompt-file <file>] [--confirm-spend]");
     return 2;
   }
   const baseDir = deps.baseDir ?? backendRoot;
@@ -96,25 +88,24 @@ export async function main(argv: string[], deps: ProbeDeps = {}): Promise<number
   if (!Number.isFinite(duration) || duration <= 0) throw new Error(`bad --duration ${values.duration}`);
 
   const env = deps.env ?? process.env;
-  const { apiKey } = loadConfig(env, deps.env ? null : undefined);
-  const client = createClient({ apiKey, fetchImpl: deps.fetchImpl });
+  const provider = values.provider as ProviderName;
+  if (!PROVIDER_NAMES.includes(provider)) throw new Error(`bad --provider ${values.provider} (gemini or openrouter)`);
+  const { apiKey } = loadConfig(provider, env, deps.env ? null : undefined);
+  const prov = createProvider(provider, { apiKey, fetchImpl: deps.fetchImpl });
   const product = await loadProduct(resolve(baseDir, values.product));
-  const catalog = await listVideoModels(client);
 
   const audio = values.audio === true;
-  const infos = modelIds.map((id) => {
-    const info = assertSupported(catalog.find((m) => m.id === id), id, duration, resolution);
-    return audio ? assertAudioCapable(info) : info;
-  });
+  for (const id of modelIds) assertCapable(await prov.video.capabilities(id), id, duration, resolution, audio);
   const promptOverride = values["prompt-file"] ? (await readFile(resolve(baseDir, values["prompt-file"]), "utf8")).trim() : undefined;
   if (promptOverride === "") throw new Error(`${values["prompt-file"]} is empty`);
 
   if (!values["confirm-spend"]) {
     let total = 0;
     let known = true;
-    for (const info of infos) {
-      const est = estimateCost(info, duration, resolution, { audio });
-      out(`${info.id}  ${duration}s @ ${resolution}${audio ? " with audio" : ""}  estimate ${est === null ? (isTokenPriced(info) ? "unknown (token-priced)" : audio ? "unknown (no audio price)" : "unknown") : "$" + est.toFixed(4)}`);
+    for (const id of modelIds) {
+      const e = await prov.video.estimate(id, duration, resolution, { audio });
+      const est = e.usd;
+      out(`${id}  ${duration}s @ ${resolution}${audio ? " with audio" : ""}  estimate ${est === null ? (e.unknownReason === "token-priced" ? "unknown (token-priced)" : audio ? "unknown (no audio price)" : "unknown") : "$" + est.toFixed(4)}`);
       if (est === null) known = false;
       else total += est;
     }
@@ -134,15 +125,14 @@ export async function main(argv: string[], deps: ProbeDeps = {}): Promise<number
       const outPath = join(runsDir, runId, "video.mp4");
       let cost: Cost = "unknown";
       try {
-        const id = await submitVideo(
-          client,
+        const id = await prov.video.submit(
           { model, prompt, imageDataUri, duration, resolution, aspectRatio: "9:16", generateAudio: audio },
           log,
         );
-        const st = await pollVideo(client, id, { intervalMs: deps.intervalMs, sleep: deps.sleep, log });
+        const st = await prov.video.poll(id, { intervalMs: deps.intervalMs, sleep: deps.sleep, log });
         cost = st.cost;
         if (st.status !== "completed") return [model, String(st.cost), `${st.status}: ${st.error ?? ""}`, "-"];
-        await downloadVideo(client, id, outPath, { log, cost: st.cost });
+        await prov.video.download(id, outPath, { log, cost: st.cost });
         const p = await ffprobe(outPath);
         return [model, String(st.cost), `${p.duration} ${p.fps}fps ${p.size}${p.audio === undefined ? "" : p.audio ? " audio" : " no-audio"}`, outPath];
       } catch (e) {

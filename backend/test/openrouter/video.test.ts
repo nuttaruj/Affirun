@@ -155,7 +155,7 @@ describe("probe main", () => {
     await writeFile(join(dir, "1.jpg"), Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0]));
     return base;
   }
-  const argv = ["--", "--product", "samples/demo", "--models", MODEL, "--resolution", "480p", "--duration", "5"];
+  const argv = ["--", "--product", "samples/demo", "--provider", "openrouter", "--models", MODEL, "--resolution", "480p", "--duration", "5"];
 
   it("without --confirm-spend sends zero POST /videos and prints an estimate", async () => {
     const baseDir = await setup();
@@ -180,7 +180,7 @@ describe("probe main", () => {
       return json({ id: "j1", status: "completed", usage: { cost: 0.1 } });
     });
     const lines: string[] = [];
-    await main([...argv, "--confirm-spend"], {
+    await main(["--provider", "openrouter", ...argv, "--confirm-spend"], {
       env: { OPENROUTER_API_KEY: KEY },
       fetchImpl,
       baseDir,
@@ -236,7 +236,7 @@ describe("probe main --audio / --prompt-file", () => {
       return json({ id: "j1", status: "completed", usage: { cost: 0.5 } });
     });
     const lines: string[] = [];
-    await main(["--", "--product", "samples/demo", "--models", "v/audio", "--resolution", "480p", "--duration", "5", ...extra], {
+    await main(["--", "--product", "samples/demo", "--provider", "openrouter", "--models", "v/audio", "--resolution", "480p", "--duration", "5", ...extra], {
       env: { OPENROUTER_API_KEY: KEY }, fetchImpl, baseDir: base, runsDir: join(base, "runs"), out: (l) => lines.push(l),
       ffprobe: async () => ({ duration: "5.00s", fps: "24.00", size: "720x1280", audio: true }), sleep: async () => {},
     });

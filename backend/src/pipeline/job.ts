@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { ProviderName } from "../providers/types.js";
 import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { Cost } from "../cost.js";
@@ -33,6 +34,8 @@ export interface Job {
   version: 1;
   id: string;
   mode?: JobMode;
+  /** A job without `provider` ran on OpenRouter. */
+  provider?: ProviderName;
   model: string;
   resolution: string;
   seconds: number;
@@ -50,6 +53,7 @@ export interface Job {
 export interface JobKey {
   productDir: string;
   mode?: JobMode;
+  provider?: ProviderName;
   model: string;
   resolution: string;
   seconds: number;
@@ -59,7 +63,7 @@ export interface JobKey {
 /** Same product + model + resolution + length -> same job, so a double run reuses it. */
 export function jobIdFor(k: JobKey): string {
   return createHash("sha256")
-    .update([k.productDir, ...(k.mode === "full" ? ["full"] : []), k.model, k.resolution, k.seconds, k.shotSeconds].join("\0"))
+    .update([k.productDir, ...(k.mode === "full" ? ["full"] : []), ...(k.provider && k.provider !== "openrouter" ? [k.provider] : []), k.model, k.resolution, k.seconds, k.shotSeconds].join("\0"))
     .digest("hex")
     .slice(0, 12);
 }
@@ -71,6 +75,7 @@ export function newJob(id: string, k: Omit<JobKey, "productDir">): Job {
     version: 1,
     id,
     mode: k.mode ?? "compose",
+    ...(k.provider && k.provider !== "openrouter" ? { provider: k.provider } : {}),
     model: k.model,
     resolution: k.resolution,
     seconds: k.seconds,
@@ -102,8 +107,8 @@ export async function loadJob(runsDir: string, id: string): Promise<Job | null> 
 
 /** A resume must use the stored job's parameters: shots from two models must never mix in one job. */
 export function assertJobMatches(job: Job, k: Omit<JobKey, "productDir">): void {
-  const diffs = (["mode", "model", "resolution", "seconds", "shotSeconds"] as const)
-    .map((f) => [f, f === "mode" ? job.mode ?? "compose" : job[f], f === "mode" ? k.mode ?? "compose" : k[f]] as const)
+  const diffs = (["mode", "provider", "model", "resolution", "seconds", "shotSeconds"] as const)
+    .map((f) => [f, f === "mode" ? job.mode ?? "compose" : f === "provider" ? job.provider ?? "openrouter" : job[f], f === "mode" ? k.mode ?? "compose" : f === "provider" ? k.provider ?? "openrouter" : k[f]] as const)
     .filter(([, stored, req]) => stored !== req)
     .map(([f, stored, req]) => `${f}: stored ${stored}, requested ${req}`);
   if (diffs.length) throw new Error(`job ${job.id} parameter mismatch (${diffs.join("; ")}); use a new --job id or the stored values`);

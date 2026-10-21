@@ -157,7 +157,7 @@ async function setup() {
   const runsDir = join(base, "runs");
   const lines: string[] = [];
   const run = (fetchImpl: typeof fetch, extra: string[] = ["--confirm-spend"], env: NodeJS.ProcessEnv = {}, mode = "compose") =>
-    main(["--product", "samples/bottle", "--model", MODEL, "--mode", mode, "--resolution", "480p", "--seconds", "15", ...extra], {
+    main(["--product", "samples/bottle", "--provider", "openrouter", "--model", MODEL, "--mode", mode, "--resolution", "480p", "--seconds", "15", ...extra], {
       env: { OPENROUTER_API_KEY: KEY, ...env },
       fetchImpl,
       baseDir: base,
@@ -380,6 +380,37 @@ describe("make:clip --mode full", () => {
     expect(await t.run(p.fetchImpl, FULL, {}, "full")).toBe(0);
     expect(posts(p.calls)).toHaveLength(0);
     expect(t.lines.join("\n")).toContain("video estimate $0.4000");
+  });
+});
+
+describe("--provider", () => {
+  it("gemini is not implemented yet: error before any request", async () => {
+    const t = await setup();
+    const p = provider();
+    await expect(t.run(p.fetchImpl, [...JOB, ...FULL, "--provider", "gemini"], { GEMINI_API_KEY: "g-test-key" }, "full")).rejects.toThrow(/gemini is not implemented/);
+    expect(p.calls).toHaveLength(0);
+  });
+
+  it("missing key of the selected provider -> clear error naming the variable, never a key value", async () => {
+    const t = await setup();
+    const p = provider();
+    const err = await t.run(p.fetchImpl, [...JOB, ...FULL, "--provider", "gemini"], {}, "full").catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toMatch(/GEMINI_API_KEY is not set/);
+    expect((err as Error).message).not.toContain(KEY);
+    await expect(t.run(p.fetchImpl, [...JOB, ...FULL], { OPENROUTER_API_KEY: "" }, "full")).rejects.toThrow(/OPENROUTER_API_KEY is not set/);
+    expect(p.calls).toHaveLength(0);
+  });
+
+  it("rejects an unknown provider", async () => {
+    const t = await setup();
+    await expect(t.run(provider().fetchImpl, [...JOB, ...FULL, "--provider", "nope"], {}, "full")).rejects.toThrow(/bad --provider/);
+  });
+
+  it("jobIdFor keeps the openrouter id and gives gemini a different one", () => {
+    const k = { productDir: "/p", model: "m", resolution: "480p", seconds: 30, shotSeconds: 5 };
+    expect(jobIdFor({ ...k, provider: "openrouter" })).toBe(jobIdFor(k));
+    expect(jobIdFor({ ...k, provider: "gemini" })).not.toBe(jobIdFor(k));
   });
 });
 

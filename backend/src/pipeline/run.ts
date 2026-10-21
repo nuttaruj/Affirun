@@ -5,9 +5,9 @@ import { createAttemptLog, type AttemptLog } from "../cost.js";
 import { compose, TimingError } from "../media/compose.js";
 import { probe } from "../media/ffprobe.js";
 import type { Caption } from "../media/ass.js";
-import { HttpError, isRateLimit, isRejection, NetworkError, type OpenRouterClient } from "../openrouter/http.js";
-import { speak } from "../openrouter/tts.js";
-import { downloadVideo, imageToDataUri, pollVideo, submitVideo } from "../openrouter/video.js";
+import { HttpError, isRateLimit, isRejection, NetworkError } from "../openrouter/http.js";
+import { imageToDataUri } from "../openrouter/video.js";
+import type { Provider } from "../providers/types.js";
 import { PlanError, planClip, planFull } from "../plan/planner.js";
 import type { CreativePlan, FullPlan, ProductInput } from "../plan/schema.js";
 import {
@@ -30,7 +30,7 @@ export const MAX_SHOT_ATTEMPTS = 2;
 export const MAX_RATE_LIMIT_TRIES = 3;
 
 export interface RunOptions {
-  client: OpenRouterClient;
+  provider: Provider;
   /** Default "compose" for direct callers; make:clip defaults to "full". */
   mode?: JobMode;
   runsDir: string;
@@ -122,7 +122,7 @@ export async function runJob(o: RunOptions): Promise<Job> {
 async function runLocked(o: RunOptions): Promise<Job> {
   const dir = jobDir(o.runsDir, o.jobId);
   const mode: JobMode = o.mode ?? "compose";
-  const params = { mode, model: o.model, resolution: o.resolution, seconds: o.seconds, shotSeconds: o.shotSeconds };
+  const params = { mode, provider: o.provider.name, model: o.model, resolution: o.resolution, seconds: o.seconds, shotSeconds: o.shotSeconds };
   const stored = await loadJob(o.runsDir, o.jobId);
   if (stored) assertJobMatches(stored, params);
   const job = stored ?? newJob(o.jobId, params);
@@ -171,8 +171,8 @@ async function runLocked(o: RunOptions): Promise<Job> {
     const cap = capture(baseLog);
     try {
       let made: CreativePlan | FullPlan;
-      if (mode === "full") made = fullPlan = await planFull(o.client, o.product, o.images, { seconds: o.seconds, log: cap.log });
-      else made = plan = await planClip(o.client, o.product, o.images, { targetSeconds: o.seconds, shotSeconds: o.shotSeconds, log: cap.log });
+      if (mode === "full") made = fullPlan = await planFull(o.provider.chat, o.product, o.images, { seconds: o.seconds, log: cap.log });
+      else made = plan = await planClip(o.provider.chat, o.product, o.images, { targetSeconds: o.seconds, shotSeconds: o.shotSeconds, log: cap.log });
       job.plan.costs.push(...cap.seen.results);
       await writeAtomic(planPath, JSON.stringify(made, null, 2));
       job.plan.state = "done";
@@ -207,7 +207,7 @@ async function runLocked(o: RunOptions): Promise<Job> {
       await store.save();
       const cap = capture(baseLog);
       try {
-        const r = await speak(o.client, plan!.narration, { outPath: join(dir, "voice.wav"), log: cap.log });
+        const r = await o.provider.tts.speak(plan!.narration, { outPath: join(dir, "voice.wav"), log: cap.log });
         v.costs.push({ providerJobId: r.generationId, status: "completed", cost: r.cost });
         v.file = rel(r.path);
         v.duration = r.duration;
@@ -246,8 +246,7 @@ async function runLocked(o: RunOptions): Promise<Job> {
           for (let tries = 1; ; tries++) {
             const cap = capture(baseLog);
             try {
-              s.providerJobId = await submitVideo(
-                o.client,
+              s.providerJobId = await o.provider.video.submit(
                 {
                   model: o.model,
                   prompt: spec.prompt,
@@ -305,7 +304,7 @@ async function runLocked(o: RunOptions): Promise<Job> {
         const id = s.providerJobId;
         let st;
         try {
-          st = await pollVideo(o.client, id, { intervalMs: o.intervalMs, sleep, log: baseLog });
+          st = await o.provider.video.poll(id, { intervalMs: o.intervalMs, sleep, log: baseLog });
         } catch (e) {
           // The paid job may still be running: keep providerJobId and state "submitted" so a rerun resumes polling.
           notes.push(`shot ${i} (${id}): ${msg(e)}`);
@@ -314,7 +313,7 @@ async function runLocked(o: RunOptions): Promise<Job> {
         if (!s.costs.some((c) => c.providerJobId === id)) s.costs.push({ providerJobId: id, status: st.status, cost: st.cost });
         if (st.status === "completed") {
           try {
-            await downloadVideo(o.client, id, outPath, { log: baseLog, cost: st.cost });
+            await o.provider.video.download(id, outPath, { log: baseLog, cost: st.cost });
           } catch (e) {
             notes.push(`shot ${i} (${id}) download: ${msg(e)}`);
             await store.save();
