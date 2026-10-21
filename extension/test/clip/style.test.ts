@@ -61,15 +61,59 @@ describe("style reaches the planner and the job", () => {
     expect(systemOf(fake.plannerPosts()[0]!)).not.toContain(handsText(character));
   });
 
-  it("a videoPrompt that lacks the character text is re-planned once, then failed with 0 video POSTs", async () => {
+  describe("the code injects the character text into every non-studio videoPrompt", () => {
     const character = { type: "thai_person", gender: "male", age: "30s" } as const;
-    const s = style({ scene: "review_demo", character });
-    const { fake, deps } = await setup({ plan: plan("") });
-    const r = await runClip(product(), { seconds: 10, confirm: true, style: s }, deps);
-    expect(r).toMatchObject({ state: "failed", reason: "พรอมต์ไม่มีคำบรรยายตัวละครตามที่กำหนด" });
-    expect(fake.plannerPosts()).toHaveLength(2);
-    expect(userOf(fake.plannerPosts()[1]!)).toContain(characterText(character));
-    expect(fake.interactionPosts()).toHaveLength(0);
+    const count = (hay: string, needle: string) => hay.split(needle).length - 1;
+    const prompts = async (db: Awaited<ReturnType<typeof setup>>["db"]) => ((await getJob(db, "job-1")) as ClipJob).plan!.segments.map((s) => s.videoPrompt);
+
+    it("a model that omits the text: 1 planner call, the exact text once per prompt, video POSTs proceed", async () => {
+      const { db, fake, deps } = await setup({ segments: 2, plan: planJson(2) });
+      const r = await runClip(product(), { seconds: 20, confirm: true, style: style({ character }) }, deps);
+      expect(r.state).toBe("done");
+      expect(fake.plannerPosts()).toHaveLength(1);
+      expect(fake.interactionPosts()).toHaveLength(2);
+      const ps = await prompts(db);
+      expect(ps).toHaveLength(2);
+      for (const p of ps) {
+        expect(count(p, characterText(character))).toBe(1);
+        expect(p.startsWith(`Character: ${characterText(character)}. `)).toBe(true);
+      }
+      // what is sent carries the injected text too
+      expect(count(JSON.stringify(fake.interactionPosts()[0]!.body), characterText(character))).toBe(1);
+    });
+
+    it("a model that paraphrases the text still succeeds with 1 planner call", async () => {
+      const { db, fake, deps } = await setup({ plan: { ...planJson(1), segments: [{ videoPrompt: `A man about thirty in a blue shirt. voiceover in Thai "${FILL}"`, narration: FILL }] } });
+      const r = await runClip(product(), { seconds: 10, confirm: true, style: style({ character }) }, deps);
+      expect(r.state).toBe("done");
+      expect(fake.plannerPosts()).toHaveLength(1);
+      expect(count((await prompts(db))[0]!, characterText(character))).toBe(1);
+    });
+
+    it("a prompt that already holds the text is not duplicated", async () => {
+      const who = characterText(character);
+      const p = { ...planJson(1), segments: [{ videoPrompt: `${who}. Vertical 9:16 scene. voiceover in Thai "${FILL}"`, narration: FILL }] };
+      const { db, deps } = await setup({ plan: p });
+      expect((await runClip(product(), { seconds: 10, confirm: true, style: style({ character }) }, deps)).state).toBe("done");
+      const [vp] = await prompts(db);
+      expect(count(vp!, who)).toBe(1);
+      expect(vp!.startsWith("Character:")).toBe(false);
+    });
+
+    it("studio gets nothing injected", async () => {
+      const { db, deps } = await setup({ plan: planJson(1) });
+      expect((await runClip(product(), { seconds: 10, confirm: true, style: style({ scene: "studio", character }) }, deps)).state).toBe("done");
+      expect(await prompts(db)).toEqual([planJson(1).segments[0]!.videoPrompt]);
+    });
+
+    it("POV injects the hands variant, not the full description", async () => {
+      const { db, deps } = await setup({ plan: planJson(1) });
+      expect((await runClip(product(), { seconds: 10, confirm: true, style: style({ scene: "pov", character }) }, deps)).state).toBe("done");
+      const [vp] = await prompts(db);
+      expect(vp!.startsWith(`Character: ${handsText(character)}. `)).toBe(true);
+      expect(count(vp!, handsText(character))).toBe(1);
+      expect(vp!).not.toContain(characterText(character));
+    });
   });
 
   it("resume uses the saved style and never resolves again", async () => {

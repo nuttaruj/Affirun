@@ -50,7 +50,7 @@ export function segmentedSystemPrompt(p: SegmentedPromptParams): string {
     "Never claim benefits, effects or results that are not stated in the product data.",
     `\`segments\` has exactly ${p.segments} items. Segment 0 lasts about ${p.baseSeconds} seconds; each later segment extends the previous clip by about ${p.extendSeconds} seconds.`,
     `Style (${sceneName}). ${sceneDirective(style.scene, style.character)}`,
-    ...(who ? [`The same character appears in every clip, described exactly as: ${who}. Copy this description word for word into every \`videoPrompt\`.`] : []),
+    ...(who ? [`The same character appears in every clip, described exactly as: ${who}. Keep this character the same in every clip.`] : []),
     `Tone of the spoken lines: ${tone}.`,
     "Keep the product model, color, shape and logo exactly as in the image.",
     `Each segment's \`narration\` is natural spoken Thai, at most ${segmentBudget(0, p)} characters for segment 0 and at most ${segmentBudget(1, p)} for the others (about ${p.maxThaiCharsPerSecond} characters per second), and at least ${segmentFloor(0, p)} and ${segmentFloor(1, p)} characters respectively so the line fills its time. The lines together read as one continuous script.`,

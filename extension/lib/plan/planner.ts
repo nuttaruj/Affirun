@@ -23,14 +23,13 @@ export function segmentCount(seconds: number): number {
 /** The length the model really produces: 10 + (segments - 1) x 10. */
 export const realSeconds = (segments: number) => DEFAULT_BASE_SECONDS + (segments - 1) * DEFAULT_EXTEND_SECONDS;
 
-export type ContentProblem = "banned" | "latin" | "pronunciation" | "short" | "long" | "character";
+export type ContentProblem = "banned" | "latin" | "pronunciation" | "short" | "long";
 export const CONTENT_REASON: Record<ContentProblem, string> = {
   banned: "มีคำต้องห้ามในบท",
   latin: "บทยังมีคำภาษาอังกฤษ",
   pronunciation: "บทไม่ใช้คำอ่านตามตาราง",
   short: "บทสั้นเกินไป",
   long: "บทยาวเกินไป",
-  character: "พรอมต์ไม่มีคำบรรยายตัวละครตามที่กำหนด",
 };
 
 /**
@@ -80,9 +79,6 @@ function contentProblems(plan: SegmentedPlan, style: ResolvedStyle, sp: Paramete
   if (short.length) add("short", `narration is too short to fill its time (${short.join("; ")}). Allowed range: ${ranges}. Never repeat a sentence to fill time.`);
   const long = plan.segments.flatMap((s, k) => (len(s.narration) > segmentBudget(k, sp) ? [`segment ${k} has ${len(s.narration)}`] : []));
   if (long.length) add("long", `narration is too long for its time (${long.join("; ")}). Allowed range: ${ranges}.`);
-  const who = sceneCharacterText(style.scene, style.character);
-  const lacking = who ? plan.segments.flatMap((s, k) => (s.videoPrompt.includes(who) ? [] : [k])) : [];
-  if (lacking.length) add("character", `videoPrompt of segment(s) ${lacking.join(", ")} lacks the character description. Copy it word for word: ${who}`);
   if (problems.length && table.length) notes.push(`Pronunciation table (written -> spoken): ${tableText(table)}.`);
   if (problems.length && banned.length) notes.push(`Banned words: ${JSON.stringify(banned)}.`);
   return { problems, feedback: notes.join(" ") };
@@ -139,5 +135,8 @@ export async function planFull(
   if (!plan.overlay && style.text !== "none") throw new PlanError("schema violation: overlay is missing");
   const found = contentProblems(plan, style, sp);
   if (found.problems.length) throw new PlanContentError(found.problems, found.feedback, costUsd);
+  // The code, not the model, guarantees the same character words in every clip (empty for studio and for no character).
+  const who = sceneCharacterText(style.scene, style.character);
+  if (who) for (const s of plan.segments) if (!s.videoPrompt.includes(who)) s.videoPrompt = `Character: ${who}. ${s.videoPrompt}`;
   return { plan, costUsd };
 }
