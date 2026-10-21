@@ -1,15 +1,14 @@
 import { cleanClipDefaults, cleanStyleOverride } from "../settings";
-import { CLIP_SECONDS, type ClipDefaults, type StyleOverride } from "../style/catalog";
+import type { ClipDefaults, StyleOverride } from "../style/catalog";
 
 export const QUEUE_FIELD = "clipQueue";
 /** A round never holds more than this many products (storage is untrusted; every clip costs money). */
 export const MAX_QUEUE_ITEMS = 200;
 
-/** One product of a round. `override` and `seconds` are the per-product tweaks; the character is not here (one per round). */
+/** One product of a round. `override` is the per-product tweak; the character and the length are not here (one each per round). */
 export interface QueueItem {
   productId: string;
   override?: StyleOverride;
-  seconds?: number;
 }
 
 /** What is stored: the products still to start, and the round's defaults as they were when the round began. */
@@ -24,7 +23,7 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object
 
 /**
  * Stored JSON is untrusted: an item with no product id is dropped, a product with no row (`known`) is dropped,
- * an invalid style choice is dropped, a product appears once, and at most MAX_QUEUE_ITEMS are kept.
+ * an invalid style choice is dropped, an old per-item `seconds` is ignored, a product appears once, and at most MAX_QUEUE_ITEMS are kept.
  */
 export function cleanItems(v: unknown, known?: ReadonlySet<string>): QueueItem[] {
   if (!Array.isArray(v)) return [];
@@ -38,7 +37,6 @@ export function cleanItems(v: unknown, known?: ReadonlySet<string>): QueueItem[]
     const override = cleanStyleOverride(x.override);
     const item: QueueItem = { productId: x.productId };
     if (Object.keys(override).length > 0) item.override = override;
-    if ((CLIP_SECONDS as readonly unknown[]).includes(x.seconds)) item.seconds = x.seconds as number;
     out.push(item);
   }
   return out;

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { SKIP_NO_PRODUCT_TEXT, SKIP_OPEN_JOB_TEXT, createClipController, type ClipEnv } from "../../entrypoints/sidepanel/clips";
+import { BAD_LENGTH_TEXT, SKIP_NO_PRODUCT_TEXT, SKIP_OPEN_JOB_TEXT, createClipController, type ClipEnv } from "../../entrypoints/sidepanel/clips";
 import type { ClipJob } from "../../lib/clip/job";
 import { runClip as engineRun } from "../../lib/clip/run";
 import { clearProducts, getJob, putJob, putVideo, upsertProducts } from "../../lib/db";
@@ -153,12 +153,94 @@ describe("queue in the controller (fake fetch, no paid call)", () => {
     expect(styles.map((s) => [s?.scene, s?.tone])).toEqual([["lifestyle", "friendly"], ["studio", "hardsell"], ["lifestyle", "soft"]]);
   });
 
-  it("per-product length: an item's seconds wins over the default", async () => {
+  it("length is global: a queue of 3 uses the default seconds for all 3", async () => {
     const w = await world();
-    const { c, runClip } = w.make();
+    const { c, runClip } = w.make({ getSeconds: async () => 30 });
     await c.mount();
-    await c.startQueue([{ productId: "shopee:1" }, { productId: "shopee:2", seconds: 20 }], D);
-    expect(runClip.mock.calls.map((a) => a[1].seconds)).toEqual([10, 20]);
+    await c.startQueue(ids(3).map((i) => ({ productId: `shopee:${i}` })), { ...D, seconds: 20 });
+    expect(runClip.mock.calls.map((a) => a[1].seconds)).toEqual([30, 30, 30]);
+  });
+
+  it.each([
+    ["missing", undefined],
+    ["throwing", async () => { throw new Error("storage"); }],
+    ["not a CLIP_SECONDS value (7)", async () => 7],
+    ["not a CLIP_SECONDS value (100)", async () => 100],
+    ["NaN", async () => NaN],
+    ["0", async () => 0],
+  ])("getSeconds %s -> the round's stored seconds are used", async (_n, getSeconds) => {
+    const w = await world();
+    const { c, runClip } = w.make(getSeconds ? { getSeconds } : {});
+    await c.mount();
+    await c.startQueue(ids(2).map((i) => ({ productId: `shopee:${i}` })), { ...D, seconds: 20 });
+    expect(runClip.mock.calls.map((a) => a[1].seconds)).toEqual([20, 20]);
+  });
+
+  it("no valid length anywhere: the round is refused with a Thai notice, nothing is stored or sent", async () => {
+    const w = await world();
+    const { c, runClip } = w.make({ getSeconds: async () => 7 });
+    await c.mount();
+    expect(await c.startQueue([{ productId: "shopee:1" }], { ...D, seconds: 7 })).toBe(false);
+    expect(c.notice).toBe(BAD_LENGTH_TEXT);
+    expect(runClip).not.toHaveBeenCalled();
+    expect(w.m.clipQueue).toBeUndefined();
+  });
+
+  it("the resume bar follows the global length: a new default saved while the queue waits shows at once", async () => {
+    const w = await world();
+    w.m.clipQueue = { items: [{ productId: "shopee:1" }, { productId: "shopee:2" }], defaults: D };
+    let secs = 10;
+    const { c, runClip } = w.make({ getSeconds: async () => secs });
+    await c.mount();
+    expect(c.queue.lengths).toBe("10 วินาที");
+    secs = 20;
+    await c.refreshSeconds();
+    expect(c.queue.lengths).toBe("20 วินาที");
+    await c.resumeQueue();
+    expect(runClip.mock.calls.map((a) => a[1].seconds)).toEqual([20, 20]);
+  });
+
+  it("resume on an unsupported length (OpenRouter) takes no item, shows a notice and leaves the queue intact", async () => {
+    const w = await world();
+    w.m.clipQueue = { items: [{ productId: "shopee:1" }, { productId: "shopee:2" }], defaults: D };
+    const { c, runClip } = w.make({ checkSeconds: async (s) => `โมเดลนี้ไม่รองรับความยาว ${s} วินาที` });
+    await c.mount();
+    await c.resumeQueue();
+    expect(runClip).not.toHaveBeenCalled();
+    expect(c.notice).toBe("โมเดลนี้ไม่รองรับความยาว 10 วินาที");
+    expect(c.queue).toMatchObject({ running: false, pending: 2 });
+    expect((w.m.clipQueue as { items: unknown[] }).items).toHaveLength(2);
+  });
+
+  it("a new round on an unsupported length is refused before anything is stored", async () => {
+    const w = await world();
+    const { c, runClip } = w.make({ checkSeconds: async () => "ไม่รองรับ" });
+    await c.mount();
+    expect(await c.startQueue([{ productId: "shopee:1" }], D)).toBe(false);
+    expect(c.notice).toBe("ไม่รองรับ");
+    expect(runClip).not.toHaveBeenCalled();
+    expect(w.m.clipQueue).toBeUndefined();
+  });
+
+  it("the length stops being supported mid-round: the clip in hand finishes, the next item is not taken, the queue pauses", async () => {
+    const w = await world();
+    let calls = 0;
+    const { c, runClip } = w.make({ checkSeconds: async () => (++calls >= 3 ? "ไม่รองรับ" : null) });
+    await c.mount();
+    await c.startQueue(ids(3).map((i) => ({ productId: `shopee:${i}` })), D);
+    expect(runClip).toHaveBeenCalledTimes(1);
+    expect(c.queue).toMatchObject({ running: false, ok: 1, pending: 2, stopReason: "หยุดคิว: ไม่รองรับ" });
+    expect((w.m.clipQueue as { items: unknown[] }).items).toHaveLength(2);
+  });
+
+  it("a legacy stored item with its own seconds is ignored; resume uses the current default and the bar shows it", async () => {
+    const w = await world();
+    w.m.clipQueue = { items: [{ productId: "shopee:1", seconds: 20 }, { productId: "shopee:2", seconds: 30 }], defaults: D };
+    const { c, runClip } = w.make({ getSeconds: async () => 30 });
+    await c.mount();
+    expect(c.queue).toMatchObject({ pending: 2, lengths: "30 วินาที" });
+    await c.resumeQueue();
+    expect(runClip.mock.calls.map((a) => [a[0].id, a[1].seconds])).toEqual([["shopee:1", 30], ["shopee:2", 30]]);
   });
 
   it("S4: one character for the round: the same words in every clip's prompt, whatever the scene", async () => {
@@ -375,7 +457,7 @@ describe("two windows share one storage and one lock", () => {
     hB.c = b.c;
     await b.c.mount();
     expect(b.c.queue.pending).toBe(2);
-    expect(b.c.queue.lengths).toBe("10 วินาที × 2");
+    expect(b.c.queue.lengths).toBe("10 วินาที");
 
     await a.c.resumeQueue();
     expect(seen.duringPending).toBe(1);
@@ -447,7 +529,7 @@ describe("queue rules", () => {
     expect(w.fake.plannerPosts()).toHaveLength(1);
     expect(pids({ runClip })).toEqual(["shopee:1"]);
     expect(c.views.get("shopee:1")?.phase).toBe("paused");
-    expect(c.queue).toMatchObject({ running: false, ok: 0, failed: 1, pending: 2, stopReason: "หยุดคิว: Gemini จำกัดโควตา", lengths: "10 วินาที × 2" });
+    expect(c.queue).toMatchObject({ running: false, ok: 0, failed: 1, pending: 2, stopReason: "หยุดคิว: Gemini จำกัดโควตา", lengths: "10 วินาที" });
     expect((w.m.clipQueue as { items: unknown[] }).items).toHaveLength(2);
   });
 

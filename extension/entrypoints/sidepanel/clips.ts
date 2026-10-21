@@ -5,7 +5,7 @@ import { isClipJob, type ClipJob, type JobState, type ClipProgress, type ClipRes
 import { QUEUE_LOCK, tryLock } from "../../lib/clip/locks";
 import { QUOTA_FAILURE_RE } from "../../lib/plan/retry";
 import { createQueue, type ClipQueue, type QueueArea, type QueueItem } from "../../lib/clip/queue";
-import type { ClipDefaults, ResolvedStyle } from "../../lib/style/catalog";
+import { CLIP_SECONDS, type ClipDefaults, type ResolvedStyle } from "../../lib/style/catalog";
 import { resolveStyle } from "../../lib/style/resolve";
 import { ClipRefusedError, recoverJobs as engineRecover, resumeJobs as engineResume, runClip as engineRun, type ClipDeps } from "../../lib/clip/run";
 import type { Product } from "../../lib/research/shopee";
@@ -47,6 +47,10 @@ export interface ClipEnv {
   renderOverlay?: OverlayRenderer;
   /** Where the unfinished queue is kept (chrome.storage.local in the panel). Without it there is no queue. */
   queueArea?: QueueArea;
+  /** The current global clip length; every queued clip uses it (a resumed queue too). Without it the round's stored defaults are used. */
+  getSeconds?: () => Promise<number>;
+  /** Whether this length may be used with the chosen provider/model now: null = yes, else a Thai notice. Checked before any queue item is taken. */
+  checkSeconds?: (seconds: number) => Promise<string | null>;
   /** Draws every "random" style choice; tests inject a fixed one. Default Math.random. */
   rng?: () => number;
   download: (opts: { url: string; filename: string; conflictAction?: "uniquify"; saveAs?: boolean }) => Promise<unknown>;
@@ -70,7 +74,8 @@ export const overlayVideoId = (jobId: string) => `${jobId}:overlay`;
 
 export const SKIP_OPEN_JOB_TEXT = "มีคลิปค้างอยู่";
 export const SKIP_NO_PRODUCT_TEXT = "ไม่พบสินค้า";
-export const LOCKED_TEXT = "คิวกำลังทำงานในหน้าต่างอื่น";
+export const BAD_LENGTH_TEXT = "ความยาวคลิปที่ตั้งไว้ไม่ถูกต้อง ตั้งค่าใหม่ในสไตล์ก่อน";
+export const LOCKED_TEXT ="คิวกำลังทำงานในหน้าต่างอื่น";
 /** A paused job whose reason says the provider answered 429 / quota used up. */
 const QUOTA_PAUSED = /\(429\)|RESOURCE_EXHAUSTED/;
 /** A planner-stage failure that says the quota is used up: the text `plannerFailureText` writes for a quota-exhausted 429. */
@@ -89,7 +94,7 @@ export interface QueueView {
   skipped: { productId: string; reason: string }[];
   /** Items still stored and not started. */
   pending: number;
-  /** Lengths of the stored items, e.g. "10 วินาที × 2"; no money. */
+  /** The one length every waiting item will use, e.g. "10 วินาที"; no money. */
   lengths: string;
   /** Why the round paused by itself ("" when it did not). */
   stopReason: string;
@@ -132,6 +137,33 @@ export function createClipController(env: ClipEnv) {
   const rng = env.rng ?? Math.random;
   /** True from a user click on start / resume until the last clip of the round has settled (overlay included). */
   let queueRunning = false;
+  /** Last read of the current global length, for the sync resume-bar text. */
+  let queueSeconds: number | null = null;
+  const validSeconds = (s: unknown): s is number => (CLIP_SECONDS as readonly unknown[]).includes(s);
+  /** The global length now: `getSeconds` when it is one of CLIP_SECONDS, else the round's stored one when valid, else undefined. */
+  async function pickSeconds(fallback?: number): Promise<number | undefined> {
+    let s: unknown;
+    try {
+      s = env.getSeconds ? await env.getSeconds() : undefined;
+    } catch {
+      s = undefined;
+    }
+    const pick = validSeconds(s) ? s : validSeconds(fallback) ? fallback : undefined;
+    if (pick !== undefined) queueSeconds = pick;
+    return pick;
+  }
+  /** The length the next clip would use, or the Thai notice that says why none may start (nothing is taken from the queue then). */
+  async function lengthGate(fallback?: number): Promise<{ seconds: number } | { notice: string }> {
+    const seconds = await pickSeconds(fallback);
+    if (seconds === undefined) return { notice: BAD_LENGTH_TEXT };
+    let bad: string | null = null;
+    try {
+      bad = (await env.checkSeconds?.(seconds)) ?? null;
+    } catch {
+      bad = null;
+    }
+    return bad ? { notice: bad } : { seconds };
+  }
   let qp = { total: 0, k: 0, ok: 0, failed: 0, skipped: [] as { productId: string; reason: string }[] };
   let stopReason = "";
 
@@ -359,6 +391,15 @@ export function createClipController(env: ClipEnv) {
         for (;;) {
           if (disposed) break;
           // Storage is read again for every item: a stale copy never decides what runs.
+          // The length is checked first, so a bad one takes nothing out of the queue: it pauses with the reason.
+          const round = queue.roundDefaults();
+          if (!round) break;
+          const gate = await lengthGate(round.seconds);
+          if ("notice" in gate) {
+            stopReason = `หยุดคิว: ${gate.notice}`;
+            queue.stop();
+            break;
+          }
           const n = await queue.next(known);
           if (!n) break;
           qp.k = Math.min(qp.total, qp.ok + qp.failed + qp.skipped.length + 1);
@@ -379,7 +420,7 @@ export function createClipController(env: ClipEnv) {
             await queue.putBack(n.item, n.defaults);
             break;
           }
-          const out = await runOne(product, n.item.seconds ?? n.defaults.seconds, style);
+          const out = await runOne(product, gate.seconds, style);
           if (out === "done") qp.ok++;
           else if (out === "skipped") qp.skipped.push({ productId: id, reason: SKIP_OPEN_JOB_TEXT });
           else {
@@ -425,15 +466,15 @@ export function createClipController(env: ClipEnv) {
       else await tryLock(QUEUE_LOCK, () => queue.prune(known));
     }
     await queue.load(known);
+    const d = queue.roundDefaults();
+    if (d) await pickSeconds(d.seconds);
   }
 
-  /** "10 วินาที × 2 · 20 วินาที × 1": what the waiting queue would make, without any money figure. */
+  /** "10 วินาที": the one length the waiting queue would use, without any money figure. */
   function lengthsText(): string {
     const d = queue?.roundDefaults();
-    if (!queue || !d) return "";
-    const by = new Map<number, number>();
-    for (const i of queue.pending()) by.set(i.seconds ?? d.seconds, (by.get(i.seconds ?? d.seconds) ?? 0) + 1);
-    return [...by].sort((a, b) => a[0] - b[0]).map(([s, n]) => `${s} วินาที × ${n}`).join(" · ");
+    if (!queue || !d || queue.pending().length === 0) return "";
+    return `${queueSeconds ?? d.seconds} วินาที`;
   }
 
   return {
@@ -468,6 +509,11 @@ export function createClipController(env: ClipEnv) {
       if (!queue || queueRunning || resuming || running.size > 0 || items.length === 0) return false;
       notice = "";
       return drive(async () => {
+        const gate = await lengthGate(defaults.seconds);
+        if ("notice" in gate) {
+          notice = gate.notice;
+          return false;
+        }
         if (!(await queue.start(items, defaults, await knownProducts()))) {
           notice = "มีคิวค้างอยู่ กด ทำต่อ หรือ ล้างคิว ก่อน";
           await loadQueue(true);
@@ -482,10 +528,24 @@ export function createClipController(env: ClipEnv) {
       notice = "";
       await drive(async () => {
         await loadQueue(true);
-        queue.resume();
         const n = queue.pending().length;
-        return n > 0 ? n : false;
+        if (n === 0) return false;
+        // Same gate as a new round, before any item is taken: a bad length leaves the queue as it is.
+        const gate = await lengthGate(queue.roundDefaults()?.seconds);
+        if ("notice" in gate) {
+          notice = gate.notice;
+          env.onChange();
+          return false;
+        }
+        queue.resume();
+        return n;
       }, true);
+    },
+    /** The global length changed (saved in this panel or another): the resume bar shows the length the next click will use. */
+    async refreshSeconds(): Promise<void> {
+      if (!queue || disposed) return;
+      await pickSeconds(queue.roundDefaults()?.seconds);
+      env.onChange();
     },
     /** A storage change elsewhere: re-read the queue (and prune items whose product is gone, if the lock is free). */
     async refreshQueue(): Promise<void> {

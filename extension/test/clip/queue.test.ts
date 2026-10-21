@@ -17,14 +17,24 @@ describe("queue", () => {
   it("hands items out in the order given, one at a time, with the round's defaults", async () => {
     const { area } = memArea();
     const q = createQueue(area);
-    await q.start([{ productId: "a" }, { productId: "b", override: { tone: "soft" }, seconds: 20 }, { productId: "c" }], D);
+    await q.start([{ productId: "a" }, { productId: "b", override: { tone: "soft" } }, { productId: "c" }], D);
     expect(q.pending().map((i) => i.productId)).toEqual(["a", "b", "c"]);
     expect((await q.next())?.item.productId).toBe("a");
     const b = await q.next();
-    expect(b?.item).toEqual({ productId: "b", override: { tone: "soft" }, seconds: 20 });
+    expect(b?.item).toEqual({ productId: "b", override: { tone: "soft" } });
     expect(b?.defaults.character).toEqual({ type: "animal_3d", kind: "cat" });
     expect((await q.next())?.item.productId).toBe("c");
     expect(await q.next()).toBeNull();
+  });
+
+  it("a legacy stored item with a per-product `seconds` loses it: ignored, not a failure", async () => {
+    const raw = { items: [{ productId: "a", seconds: 20 }, { productId: "b", override: { tone: "soft" }, seconds: 30 }], defaults: D };
+    const { area } = memArea({ [QUEUE_FIELD]: raw });
+    const q = createQueue(area);
+    await q.load();
+    expect(q.pending()).toEqual([{ productId: "a" }, { productId: "b", override: { tone: "soft" } }]);
+    expect((await q.next())?.item).toEqual({ productId: "a" });
+    expect(cleanItems([{ productId: "c", seconds: 10 }])).toEqual([{ productId: "c" }]);
   });
 
   it("an item is gone from storage before it is handed out (a crash can never start it twice)", async () => {
@@ -71,7 +81,7 @@ describe("queue", () => {
     const { area } = memArea({ [QUEUE_FIELD]: raw });
     const q = createQueue(area);
     await q.load();
-    expect(q.pending()).toEqual([{ productId: "a", override: { tone: "random" } }, { productId: "b", seconds: 30 }]);
+    expect(q.pending()).toEqual([{ productId: "a", override: { tone: "random" } }, { productId: "b" }]);
     expect((await q.next())?.defaults).toMatchObject({ scene: DEFAULT_CLIP_DEFAULTS.scene, character: { type: "animal_3d", kind: "bear" } });
     expect(cleanItems("x")).toEqual([]);
   });
@@ -98,7 +108,7 @@ describe("queue", () => {
     expect(MAX_QUEUE_ITEMS).toBe(200);
     const { area } = memArea();
     const q = createQueue(area);
-    await q.start([{ productId: "a" }, { productId: "gone" }, { productId: "b", seconds: 20 }], D);
+    await q.start([{ productId: "a" }, { productId: "gone" }, { productId: "b" }], D);
     await q.load(new Set(["a", "b"]));
     expect(q.pending().map((i) => i.productId)).toEqual(["a", "b"]);
     expect(q.roundDefaults()?.seconds).toBe(10);

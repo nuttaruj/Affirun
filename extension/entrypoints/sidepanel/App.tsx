@@ -7,6 +7,7 @@ import { createOpenRouterClient } from "../../lib/openrouter/http";
 import { estimateOpenRouter } from "../../lib/openrouter/estimate";
 import { listVideoModels, selectableDurations, selectableModels, type VideoModelInfo } from "../../lib/openrouter/video";
 import {
+  CLIP_DEFAULTS_FIELD,
   KEY_STORAGE_NOTE,
   cleanClipDefaults,
   getClipDefaults,
@@ -110,8 +111,8 @@ const GENDER_LABEL: Record<Gender, string> = { female: "หญิง", male: "�
 const ANIMAL_LABEL: Record<AnimalKind, string> = { bear: "หมี", cat: "แมว", dog: "หมา", rabbit: "กระต่าย" };
 const AGE_LABEL: Record<(typeof AGES)[number], string> = { "20s": "อายุ 20+", "30s": "อายุ 30+", "40s+": "อายุ 40+" };
 
-/** A per-product change: any of scene / tone / text / length. Missing = the default. */
-type Tweak = StyleOverride & { seconds?: number };
+/** A per-product change: any of scene / tone / text. Missing = the default. Length is global, never per product. */
+type Tweak = StyleOverride;
 
 /** Keeps only the fields that differ from "use the default"; null when nothing is left. */
 function cleanTweak(t: Tweak | undefined): Tweak | null {
@@ -119,7 +120,6 @@ function cleanTweak(t: Tweak | undefined): Tweak | null {
   if (t?.scene) out.scene = t.scene;
   if (t?.tone) out.tone = t.tone;
   if (t?.text) out.text = t.text;
-  if (t?.seconds) out.seconds = t.seconds;
   return Object.keys(out).length > 0 ? out : null;
 }
 
@@ -150,8 +150,8 @@ function Choices({ list, blank }: { list: readonly Option<string>[]; blank?: str
 }
 
 function tweakToItem(productId: string, t: Tweak | undefined): QueueItem {
-  const { seconds, ...override } = cleanTweak(t) ?? {};
-  return { productId, ...(Object.keys(override).length > 0 ? { override } : {}), ...(seconds ? { seconds } : {}) };
+  const override = cleanTweak(t);
+  return { productId, ...(override ? { override } : {}) };
 }
 
 export function App() {
@@ -182,6 +182,8 @@ export function App() {
   const [orModel, setOrModel] = useState("");
   const [catalog, setCatalog] = useState<VideoModelInfo[]>([]);
   const [orStatus, setOrStatus] = useState("");
+  const catalogRef = useRef<VideoModelInfo[]>([]);
+  catalogRef.current = catalog;
   const orInfo = catalog.find((m) => m.id === orModel);
   const orDurations = orInfo ? selectableDurations(orInfo) : [];
   const [defaults, setDefaults] = useState<ClipDefaults>(DEFAULT_CLIP_DEFAULTS);
@@ -276,6 +278,13 @@ export function App() {
         getKey: getGeminiKey,
         getOpenRouter: async () => ({ provider: await getProvider(), key: await getOpenRouterKey(), model: await getOpenRouterModel() }),
         queueArea: chrome.storage.local,
+        getSeconds: async () => (await getClipDefaults()).seconds,
+        checkSeconds: async (s) => {
+          if ((await getProvider()) !== "openrouter") return null;
+          const model = await getOpenRouterModel();
+          const info = catalogRef.current.find((m) => m.id === model);
+          return info && selectableDurations(info).includes(s) ? null : `โมเดลนี้ไม่รองรับความยาว ${s} วินาที เปลี่ยนความยาวในสไตล์ก่อน`;
+        },
         download: (o) => chrome.downloads.download(o),
         onChange: () => setTick((n) => n + 1),
       });
@@ -284,6 +293,7 @@ export function App() {
       // Another panel changed the stored queue: show what is really there.
       onStore = (changes, area) => {
         if (area === "local" && QUEUE_FIELD in changes) void c.refreshQueue();
+        if (area === "local" && CLIP_DEFAULTS_FIELD in changes) void c.refreshSeconds();
       };
       chrome.storage.onChanged.addListener(onStore);
     });
@@ -357,6 +367,7 @@ export function App() {
     setDraft(cleaned);
     setBannedText(cleaned.banned.join("\n"));
     setStyleStatus("บันทึกสไตล์แล้ว");
+    void clipsRef.current?.refreshSeconds();
   };
   const patchDraft = (p: Partial<ClipDefaults>) => setDraft((d) => ({ ...d, ...p }));
   const setPron = (i: number, p: Partial<{ written: string; spoken: string }>) =>
@@ -364,7 +375,7 @@ export function App() {
 
   const openDialog = (product: Product) => {
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const want = tweaks[product.id]?.seconds ?? defaults.seconds;
+    const want = defaults.seconds;
     setDialog({ product, seconds: provider === "openrouter" ? (orDurations.includes(want) ? want : (orDurations[0] ?? 0)) : want });
   };
 
@@ -482,7 +493,7 @@ export function App() {
   const rowIds = new Set(rows.map((r) => r.product.id));
   const sel = selected.filter((id) => rowIds.has(id));
   const q = clips?.queue;
-  const lenBad = provider === "openrouter" && sel.some((id) => !orDurations.includes(tweaks[id]?.seconds ?? defaults.seconds));
+  const lenBad = provider === "openrouter" && sel.length > 0 && !orDurations.includes(defaults.seconds);
   const titleOf = (id: string) => rows.find((r) => r.product.id === id)?.product.title ?? id;
   const dropTweaks = (ids: string[]) => setTweaks((all) => Object.fromEntries(Object.entries(all).filter(([id]) => !ids.includes(id))));
   // Unticking forgets that product's tweak, so a hidden tweak never lingers.
@@ -491,11 +502,13 @@ export function App() {
     setSelected((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
   };
   // One click here confirms the whole round: it is the user's go-ahead for every clip in it.
-  const startQueue = () => {
+  const startQueue = async () => {
     if (!clips || sel.length === 0) return;
     const items = sel.map((id) => tweakToItem(id, tweaks[id]));
+    // The round uses what storage holds at click time, the same value the controller's length check reads.
+    const fresh = await getClipDefaults().catch(() => defaults);
     // The ticks and tweaks go only if the round was accepted; a refusal keeps them and shows its notice.
-    void clips.startQueue(items, defaults, () => {
+    void clips.startQueue(items, fresh, () => {
       setSelected((s) => s.filter((id) => !sel.includes(id)));
       dropTweaks(sel);
     });
@@ -865,7 +878,7 @@ export function App() {
               <p className="note">กดเริ่มสร้าง = ยืนยันสร้างทุกคลิปในรอบนี้ (เสียเงินตามจริง) ทำทีละคลิป</p>
               {lenBad && <p className="note">ความยาวที่เลือกโมเดลนี้ไม่รองรับ</p>}
               {defaultsNote && <p className="note">{defaultsNote}</p>}
-              <button className="btn btn-primary" disabled={!orReady || lenBad || clips.resuming || !defaultsLoaded} onClick={startQueue}>
+              <button className="btn btn-primary" disabled={!orReady || lenBad || clips.resuming || !defaultsLoaded} onClick={() => void startQueue()}>
                 เริ่มสร้าง {sel.length} คลิป
               </button>
             </>
@@ -968,17 +981,6 @@ export function App() {
                 </select>
               </label>
             ))}
-            <label className="field">
-              ความยาว
-              <select value={tweakDlg.value.seconds ?? ""} onChange={(e) => setTweakDlg({ ...tweakDlg, value: { ...tweakDlg.value, seconds: e.target.value ? Number(e.target.value) : undefined } })}>
-                <option value="">ใช้ค่าเริ่มต้น ({defaults.seconds} วินาที)</option>
-                {(provider === "openrouter" ? orDurations : CLIP_LENGTHS).map((n) => (
-                  <option key={n} value={n}>
-                    {n} วินาที
-                  </option>
-                ))}
-              </select>
-            </label>
             <p className="note">ตัวละครปรับรายสินค้าไม่ได้ (ใช้ตัวเดียวกันทั้งรอบ)</p>
             <div className="dialog-actions">
               <button className="btn" onClick={() => setTweakDlg(null)}>
