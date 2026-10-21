@@ -25,7 +25,7 @@ export function segmentCount(seconds: number): number {
 /** The length the model really produces: 10 + (segments - 1) x 10. */
 export const realSeconds = (segments: number) => DEFAULT_BASE_SECONDS + (segments - 1) * DEFAULT_EXTEND_SECONDS;
 
-export type ContentProblem = "banned" | "latin" | "pronunciation" | "short" | "long" | "repeat";
+export type ContentProblem = "banned" | "latin" | "pronunciation" | "short" | "long" | "repeat" | "cta";
 export const CONTENT_REASON: Record<ContentProblem, string> = {
   banned: "มีคำต้องห้ามในบท",
   latin: "บทยังมีคำภาษาอังกฤษ",
@@ -33,10 +33,14 @@ export const CONTENT_REASON: Record<ContentProblem, string> = {
   short: "บทสั้นเกินไป",
   long: "บทยาวเกินไป",
   repeat: "บทซ้ำกันระหว่างช่วง",
+  cta: "ช่วงที่ไม่ใช่ช่วงสุดท้ายมีคำเรียกให้สั่งซื้อ",
 };
 
-/** A run of this many visible characters (graphemes) shared by two segments' lines is the same sentence said twice (about 2 s of speech). A shared phrase under it (a short call to action) is allowed. */
-export const REPEAT_RUN = 20;
+/** Compound call-to-action words (never bare "ตะกร้า" or "ด้านล่าง": they are ordinary words). Only the last segment of a clip may say one; an earlier segment that does has the model close the ad mid-clip. */
+export const CTA_TERMS = ["สั่งซื้อ", "ลิงก์", "ลิงค์", "กดตะกร้า", "ตะกร้าสีส้ม", "กดสั่ง", "กดซื้อ"];
+
+/** A run of this many visible characters (graphemes, spaces and punctuation ignored) shared by two segments' lines is the same line said twice: it catches a short wrap-up such as "น่าใช้มากเลย" (10), even inside unspaced Thai. A shared run under it ("ประสิทธิภาพ" 9, "ใช้งานง่าย" 8) is a common word and allowed. */
+export const REPEAT_RUN = 10;
 /** Private-use code points: each product / brand term is replaced by its own one, so the same term matches itself across texts but counts for nothing in a run's length. */
 const PLACEHOLDER_BASE = 0xe000;
 const isPlaceholder = (g: string) => g.length === 1 && g.charCodeAt(0) >= PLACEHOLDER_BASE && g.charCodeAt(0) < PLACEHOLDER_BASE + 0x400;
@@ -124,16 +128,26 @@ function contentProblems(plan: SegmentedPlan, product: ProductInput, style: Reso
   if (long.length) add("long", `narration is too long for its time (${long.join("; ")}). Allowed range: ${ranges}.`);
   // The video model speaks what it is shown in quotes, so a line that also sits in another segment (as narration or inside that segment's prompt) is spoken twice.
   const again: string[] = [];
+  const ctas: string[] = [];
   const terms = ownTerms(product);
   plan.segments.forEach((s, k) => {
+    if (k < plan.segments.length - 1) {
+      const said = terms.reduce((t, w) => t.split(w).join(" "), norm(s.narration));
+      const cta = CTA_TERMS.filter((w) => said.includes(w));
+      if (cta.length) ctas.push(`segment ${k} is not the last but its narration has a call to action ${JSON.stringify(cta)}`);
+    }
     const own = s.videoPrompt.split(`"${s.narration}"`).join(" ");
     plan.segments.forEach((o, j) => {
       if (j === k) return;
-      if (j > k && longestShared(s.narration, o.narration, terms) >= REPEAT_RUN) again.push(`segments ${k} and ${j} have the same sentence in narration`);
+      if (j > k) {
+        const run = longestShared(s.narration, o.narration, terms);
+        if (run >= REPEAT_RUN) again.push(`segments ${k} and ${j} have the same sentence in narration (a shared run of ${run} characters; the wrap-up or closing line belongs to the last segment only)`);
+      }
       if (longestShared(own, o.narration, terms) >= REPEAT_RUN) again.push(`the videoPrompt of segment ${k} contains the line of segment ${j}`);
     });
   });
   if (again.length) add("repeat", `a sentence would be spoken more than once (${again.join("; ")}). Every segment's narration must be new content, and a videoPrompt may quote only its own segment's line. Never copy a line from another segment, not even to forbid it.`);
+  if (ctas.length) add("cta", `${ctas.join("; ")}. Only the last segment may hold a wrap-up, verdict, exclamation or call to action (buy, order, link, basket); every earlier segment must end mid-flow with no closing line.`);
   if (problems.length && table.length) notes.push(`Pronunciation table (written -> spoken): ${tableText(table)}.`);
   if (problems.length && banned.length) notes.push(`Banned words: ${JSON.stringify(banned)}.`);
   return { problems, feedback: notes.join(" ") };

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { NO_CLOSING_NOTE } from "../../lib/clip/adapters";
 import { estimate } from "../../lib/clip/cost";
 import type { ClipJob, ClipProgress } from "../../lib/clip/job";
 import { ClipRefusedError, resumeJobs, runClip } from "../../lib/clip/run";
@@ -39,7 +40,7 @@ describe("runClip", () => {
     // Exact bodies. Segment 0 carries the video task; an extend must not (the API answers 400 when both are set).
     expect(posts[1]!.body).toEqual({
       model: "gemini-omni-1.1-flash",
-      input: [{ type: "image", data: btoa(String.fromCharCode(...PNG)), mime_type: "image/png" }, { type: "text", text: planJson(2).segments[0]!.videoPrompt }],
+      input: [{ type: "image", data: btoa(String.fromCharCode(...PNG)), mime_type: "image/png" }, { type: "text", text: `${planJson(2).segments[0]!.videoPrompt} ${NO_CLOSING_NOTE}` }],
       response_format: { type: "video", aspect_ratio: "9:16", resolution: "720p" },
       generation_config: { video_config: { task: "image_to_video" } },
       background: true,

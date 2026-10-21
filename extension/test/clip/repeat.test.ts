@@ -43,7 +43,7 @@ describe("longestShared (visible characters)", () => {
   });
 
   it("the boundary: a shared run one under the threshold is allowed, at the threshold it is not", () => {
-    expect(REPEAT_RUN).toBe(20);
+    expect(REPEAT_RUN).toBe(10);
     expect(longestShared(`๑${consonants(REPEAT_RUN - 1)}๒`, `๓${consonants(REPEAT_RUN - 1)}๔`)).toBe(REPEAT_RUN - 1);
     expect(longestShared(`๑${consonants(REPEAT_RUN)}๒`, `๓${consonants(REPEAT_RUN)}๔`)).toBe(REPEAT_RUN);
   });
@@ -101,12 +101,23 @@ describe("a 20 s clip never speaks one sentence twice", () => {
     expect(fake.interactionPosts()).toHaveLength(0);
   });
 
-  it("a shared call to action under the threshold passes (the owner's CTA is 19 visible characters)", async () => {
-    const cta = "กดตะกร้าสีส้มด้านล่างเลย";
-    expect(graphemeLen(cta)).toBe(19);
-    const { r, fake } = await run({ plan: sharing(cta) });
-    expect(r.state).toBe("done");
-    expect(fake.plannerPosts()).toHaveLength(1);
+  // Changed from a shared CTA "กดตะกร้าสีส้มด้านล่างเลย" (19): the threshold is now 10 and a CTA in a non-final segment is rejected (cta.test.ts).
+  it("a shared run one under the threshold passes, at the threshold it is rejected", async () => {
+    expect(graphemeLen(consonants(REPEAT_RUN - 1))).toBe(REPEAT_RUN - 1);
+    const ok = await run({ plan: sharing(consonants(REPEAT_RUN - 1)) });
+    expect(ok.r.state).toBe("done");
+    expect(ok.fake.plannerPosts()).toHaveLength(1);
+    expect((await run({ plan: sharing(consonants(REPEAT_RUN)) })).r.reason).toBe("บทซ้ำกันระหว่างช่วง");
+  });
+
+  it("common words of 7-9 characters said in both segments pass", async () => {
+    for (const w of ["ประสิทธิภาพ", "ใช้งานง่าย", "คุ้มค่ามาก"]) expect((await run({ plan: sharing(w) })).r.state).toBe("done");
+  });
+
+  it("the owner's wrap-up, unspaced, at the end of one line and inside another, is rejected", async () => {
+    const { r, fake } = await run({ plan: sharing("น่าใช้มากเลย", "ใช้แล้วน่าใช้มากเลย") });
+    expect(r.reason).toBe("บทซ้ำกันระหว่างช่วง");
+    expect(userOf(fake.plannerPosts()[1]!)).toContain("segments 0 and 1");
   });
 
   it("the product title said in both segments passes; the same line with another title is rejected", async () => {
@@ -127,9 +138,10 @@ describe("a 20 s clip never speaks one sentence twice", () => {
     expect(r.reason).toBe("บทซ้ำกันระหว่างช่วง");
   });
 
-  it("the title plus a short call to action in both segments passes end to end", async () => {
+  // Changed: the short tail was a CTA, now rejected in a non-final segment; a non-CTA tail under the threshold keeps the intent (title + short run).
+  it("the title plus a short shared run in both segments passes end to end", async () => {
     const title = "กระบอกน้ำสแตนเลส เก็บความเย็น ส่งฟรี ของแท้";
-    const { r } = await run({ plan: sharing(`${title} กดตะกร้าสีส้มด้านล่างเลย`) }, title);
+    const { r } = await run({ plan: sharing(`${title} ${consonants(REPEAT_RUN - 1)}`) }, title);
     expect(r.state).toBe("done");
   });
 

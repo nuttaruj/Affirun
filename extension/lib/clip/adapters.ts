@@ -23,13 +23,19 @@ export interface Adapter {
   fetchVideo(id: string): Promise<Blob>;
 }
 
+/** Added in code to every segment but the last: the video model tends to close each clip with a remark or call to action of its own. */
+export const NO_CLOSING_NOTE = "Speak only the given line. Do not add a closing remark or call to action.";
+
 export function geminiAdapter(client: GeminiClient): Adapter {
   const video = createGeminiVideo(client);
   return {
     name: "Gemini",
     redact: client.redact,
-    submit: (job, k, first) =>
-      k === 0 ? video.submit(job.plan!.segments[0]!.videoPrompt, first!) : video.extend(job.segments[k - 1]!.interactionId!, job.plan!.segments[k]!.videoPrompt),
+    submit: (job, k, first) => {
+      const segs = job.plan!.segments;
+      const prompt = k < segs.length - 1 ? `${segs[k]!.videoPrompt} ${NO_CLOSING_NOTE}` : segs[k]!.videoPrompt;
+      return k === 0 ? video.submit(prompt, first!) : video.extend(job.segments[k - 1]!.interactionId!, prompt);
+    },
     poll: (_job, id, o) => video.poll(id, o),
     fetchVideo: (id) => video.fetchVideo(id),
   };
