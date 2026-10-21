@@ -8,6 +8,7 @@
     "make:clip": "tsx scripts/make-clip.ts",
     "probe:video": "tsx scripts/probe-video.ts",
     "research:pick": "tsx scripts/research-pick.ts",
+    "serve": "tsx scripts/serve.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },
