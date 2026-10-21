@@ -1,11 +1,11 @@
 import type { AddressInfo } from "node:net";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
-import type { Server } from "node:http";
+import { request as httpRequest, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadStore } from "../../src/research/store.js";
-import { createApp } from "../../src/server/app.js";
+import { HOST, createApp, listenLoopback } from "../../src/server/app.js";
 import { loadOrCreateToken } from "../../src/server/auth.js";
 import fixture from "../fixtures/shopee-product-list.json" with { type: "json" };
 
@@ -27,7 +27,7 @@ async function start(extensionId?: string) {
     return new Response(JPEG, { status: 200, headers: { "content-type": "image/jpeg" } });
   }) as typeof fetch;
   server = createApp({ token, dataDir: tmp, extensionId, samplesDir: join(tmp, "samples"), fetchImpl });
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  await listenLoopback(server, 0);
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
@@ -43,7 +43,8 @@ afterEach(async () => {
 });
 
 describe("binding and token file", () => {
-  it("listens on 127.0.0.1 only", () => {
+  it("listens on 127.0.0.1 only, through the same helper serve.ts uses", () => {
+    expect(HOST).toBe("127.0.0.1");
     expect((server.address() as AddressInfo).address).toBe("127.0.0.1");
   });
 
@@ -117,6 +118,27 @@ describe("body limits", () => {
     expect(bad.status).toBe(400);
     const shape = await call("/api/products", { method: "POST", headers: good(), body: JSON.stringify({ platform: "lazada", items: [] }) });
     expect(shape.status).toBe(400);
+  });
+});
+
+describe("chunked body", () => {
+  it("answers 413 for a chunked body over 2MB (no content-length) without a reset", async () => {
+    const chunk = Buffer.alloc(64 * 1024, 0x61);
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest(
+        base + "/api/products",
+        { method: "POST", headers: { ...good(), "transfer-encoding": "chunked" } },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.on("error", reject);
+      req.write('{"platform":"shopee","items":["');
+      for (let i = 0; i < 48; i++) req.write(chunk); // 3MB
+      req.end('"]}');
+    });
+    expect(status).toBe(413);
   });
 });
 

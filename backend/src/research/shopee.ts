@@ -48,10 +48,12 @@ const num = (v: unknown): number | null => {
 const str = (v: unknown): string | null => (typeof v === "string" && v.trim() !== "" ? v : null);
 const obj = (v: unknown): Record<string, unknown> => (v && typeof v === "object" ? (v as Record<string, unknown>) : {});
 
-/** "11%" -> 0.11; a bare number is read as a percent too (the page shows percents). */
+/** "11%" -> 0.11. A bare number <= 1 is already a fraction (0.11); a bare number > 1 is a percent (11). */
 export function parseRate(v: unknown): number | null {
+  const pct = typeof v === "string" && /%\s*$/.test(v);
   const n = num(typeof v === "string" ? v.replace(/%\s*$/, "") : v);
-  return n === null || n < 0 ? null : Math.round(n * 100) / 10000;
+  if (n === null || n < 0) return null;
+  return !pct && n <= 1 ? Math.round(n * 10000) / 10000 : Math.round(n * 100) / 10000;
 }
 
 const priceOf = (v: unknown): number | null => {

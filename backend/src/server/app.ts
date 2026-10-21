@@ -2,13 +2,25 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { join } from "node:path";
 import { z } from "zod";
 import type { FetchLike } from "../openrouter/http.js";
-import { exportProduct } from "../research/export.js";
+import { ExportExistsError, exportProduct } from "../research/export.js";
 import { select } from "../research/score.js";
 import { normalize } from "../research/shopee.js";
 import { loadStore, markExported, upsert } from "../research/store.js";
 import { originAllowed, tokenMatches } from "./auth.js";
 
 export const MAX_BODY_BYTES = 2 * 1024 * 1024;
+/** The only address the API may bind; serve.ts and the bind test both go through listenLoopback. */
+export const HOST = "127.0.0.1";
+
+export function listenLoopback(server: Server, port: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, HOST, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+}
 
 export interface AppOptions {
   token: string;
@@ -40,15 +52,27 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
   if (!/^application\/json\s*(;|$)/i.test(req.headers["content-type"] ?? "")) throw new HttpError(415, "json only");
   const declared = Number(req.headers["content-length"]);
   if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) throw new HttpError(413, "too large");
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const c of req) {
-    total += (c as Buffer).length;
-    if (total > MAX_BODY_BYTES) throw new HttpError(413, "too large");
-    chunks.push(c as Buffer);
-  }
+  const body = await new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let over = false;
+    // Keep consuming (and discarding) after the cap: stopping the read makes the client see a reset instead of the 413.
+    req.on("data", (c: Buffer) => {
+      total += c.length;
+      if (over) return;
+      if (total > MAX_BODY_BYTES) {
+        over = true;
+        chunks.length = 0;
+        reject(new HttpError(413, "too large"));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
   try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    return JSON.parse(body.toString("utf8"));
   } catch {
     throw new HttpError(400, "bad json");
   }
@@ -71,6 +95,8 @@ export function createApp(opts: AppOptions): Server {
     chain = run.catch(() => undefined);
     return run;
   };
+
+  const exporting = new Set<string>();
 
   async function route(req: IncomingMessage, url: URL): Promise<{ status: number; body: unknown }> {
     const path = url.pathname;
@@ -100,14 +126,17 @@ export function createApp(opts: AppOptions): Server {
       if (/^\d+$/.test(id)) id = `shopee:${id}`;
       const product = (await loadStore(storePath))[id];
       if (!product) throw new HttpError(404, "not found");
+      if (exporting.has(id)) throw new HttpError(409, "already exported");
+      exporting.add(id);
       try {
         const result = await exportProduct(product, { samplesDir: opts.samplesDir, fetchImpl: opts.fetchImpl });
         await serial(() => markExported(id, storePath));
         return { status: 200, body: { dir: result.dir } };
       } catch (e) {
-        if (e instanceof HttpError) throw e;
-        if (/already exists/.test((e as Error).message)) throw new HttpError(409, "already exported");
+        if (e instanceof ExportExistsError) throw new HttpError(409, "already exported");
         throw new HttpError(502, "export failed");
+      } finally {
+        exporting.delete(id);
       }
     }
     throw new HttpError(404, "not found");
@@ -136,7 +165,13 @@ export function createApp(opts: AppOptions): Server {
       } catch (e) {
         // Messages are fixed codes: nothing from the request or the filesystem is echoed back.
         if (e instanceof HttpError) {
-          if (e.status === 413) res.setHeader("connection", "close");
+          if (e.status === 413) {
+            // Keep the connection open and drain what is still arriving, so the client reads the 413 instead of a reset; but not forever.
+            req.resume();
+            const t = setTimeout(() => req.destroy(), 5000);
+            t.unref();
+            req.once("close", () => clearTimeout(t));
+          }
           return send(res, e.status, { error: e.code }, origin);
         }
         send(res, 500, { error: "internal" }, origin);

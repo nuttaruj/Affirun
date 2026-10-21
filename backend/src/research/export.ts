@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,7 +27,18 @@ export interface ExportResult {
 
 const EXT: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" };
 
-export const slugFor = (p: Pick<Product, "itemId">) => `shopee-${p.itemId}`;
+/** The target folder already exists; the caller maps this to 409 without parsing a message. */
+export class ExportExistsError extends Error {
+  readonly code = "EXPORT_EXISTS";
+  constructor(dir: string) {
+    super(`${dir} already exists; not overwriting (use --force)`);
+  }
+}
+
+export const slugFor = (p: Pick<Product, "itemId">) => {
+  if (!/^\d+$/.test(p.itemId)) throw new Error("itemId must be digits only");
+  return `shopee-${p.itemId}`;
+};
 
 export function isAllowedImageUrl(url: string): boolean {
   try {
@@ -72,7 +84,7 @@ export async function exportProduct(p: Product, opts: ExportOptions = {}): Promi
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? 20_000;
   const dir = join(samplesDir, slugFor(p));
-  if (existsSync(dir) && !opts.force) throw new Error(`${dir} already exists; not overwriting (use --force)`);
+  if (existsSync(dir) && !opts.force) throw new ExportExistsError(dir);
 
   await mkdir(samplesDir, { recursive: true });
   const stage = await mkdtemp(join(samplesDir, `.${slugFor(p)}-`));
@@ -107,8 +119,18 @@ export async function exportProduct(p: Product, opts: ExportOptions = {}): Promi
       productId: p.id,
     };
     await writeFile(join(stage, "product.json"), JSON.stringify(product, null, 2) + "\n");
-    if (opts.force) await rm(dir, { recursive: true, force: true });
-    await rename(stage, dir);
+    // --force: move the old folder aside first so a failed write never loses it.
+    const aside = opts.force && existsSync(dir) ? `${dir}.old-${process.pid}-${randomBytes(4).toString("hex")}` : null;
+    if (aside) await rename(dir, aside);
+    try {
+      await rename(stage, dir);
+    } catch (e) {
+      if (aside) await rename(aside, dir).catch(() => undefined);
+      // Two exports racing for the same folder: the loser sees a non-empty target.
+      if (["EEXIST", "ENOTEMPTY"].includes((e as NodeJS.ErrnoException).code ?? "")) throw new ExportExistsError(dir);
+      throw e;
+    }
+    if (aside) await rm(aside, { recursive: true, force: true });
     return { dir, images, skipped };
   } catch (e) {
     await rm(stage, { recursive: true, force: true });

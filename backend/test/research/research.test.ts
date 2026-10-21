@@ -3,13 +3,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { main as pickMain } from "../../scripts/research-pick.js";
-import { exportProduct, isAllowedImageUrl } from "../../src/research/export.js";
+import { loadProduct } from "../../scripts/make-clip.js";
+import { ExportExistsError, exportProduct, isAllowedImageUrl, slugFor } from "../../src/research/export.js";
 import { select } from "../../src/research/score.js";
-import { normalize, type Product } from "../../src/research/shopee.js";
+import { normalize, parseRate, type Product } from "../../src/research/shopee.js";
 import { loadStore, markExported, upsert } from "../../src/research/store.js";
 import fixture from "../fixtures/shopee-product-list.json" with { type: "json" };
 
 const NOW = new Date("2026-10-21T00:00:00Z");
+const DAY = 86_400_000;
+const atOffset = (ms: number) => new Date(NOW.getTime() + ms);
 const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(20)]);
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(20)]);
 
@@ -88,10 +91,25 @@ describe("select", () => {
   });
 
   it("skips a product exported within 14 days and allows it after", () => {
-    const recent = all().map((p) => ({ ...p, exportedAt: p.id === "shopee:9000002" ? "2026-10-10T00:00:00Z" : null }));
-    expect(ids(select(recent, { now: NOW }))).not.toContain("shopee:9000002");
-    const old = all().map((p) => ({ ...p, exportedAt: p.id === "shopee:9000002" ? "2026-10-01T00:00:00Z" : null }));
-    expect(ids(select(old, { now: NOW }))[0]).toBe("shopee:9000002");
+    const at = (ms: number) => all().map((p) => ({ ...p, exportedAt: p.id === "shopee:9000002" ? atOffset(-ms).toISOString() : null }));
+    expect(ids(select(at(11 * DAY), { now: NOW }))).not.toContain("shopee:9000002");
+    expect(ids(select(at(14 * DAY - 1), { now: NOW }))).not.toContain("shopee:9000002");
+    expect(ids(select(at(14 * DAY), { now: NOW }))[0]).toBe("shopee:9000002");
+    expect(ids(select(at(20 * DAY), { now: NOW }))[0]).toBe("shopee:9000002");
+  });
+});
+
+describe("parseRate", () => {
+  it("reads a percent string as percent, a bare number <=1 as a fraction and >1 as percent", () => {
+    expect(parseRate("11%")).toBe(0.11);
+    expect(parseRate("1%")).toBe(0.01);
+    expect(parseRate(0.11)).toBe(0.11);
+    expect(parseRate("0.11")).toBe(0.11);
+    expect(parseRate(11)).toBe(0.11);
+    expect(parseRate("11")).toBe(0.11);
+    expect(parseRate(-1)).toBeNull();
+    expect(parseRate("x")).toBeNull();
+    expect(parseRate(null)).toBeNull();
   });
 });
 
@@ -99,31 +117,32 @@ describe("store", () => {
   it("upserts without duplicates and keeps firstSeenAt and exportedAt", async () => {
     const path = join(tmp, "data", "products.json");
     const { products } = normalize(fixture, NOW);
-    expect(await upsert(products, path, new Date("2026-10-21T01:00:00Z"))).toEqual({ added: 10, updated: 0 });
-    await markExported("shopee:9000001", path, new Date("2026-10-21T02:00:00Z"));
-    const later = new Date("2026-10-22T00:00:00Z");
+    expect(await upsert(products, path, atOffset(DAY / 24))).toEqual({ added: 10, updated: 0 });
+    await markExported("shopee:9000001", path, atOffset(DAY / 12));
+    const later = atOffset(DAY);
     expect(await upsert(products, path, later)).toEqual({ added: 0, updated: 10 });
     const map = await loadStore(path);
     expect(Object.keys(map)).toHaveLength(10);
     expect(map["shopee:9000001"]).toMatchObject({
-      firstSeenAt: "2026-10-21T01:00:00.000Z",
+      firstSeenAt: atOffset(DAY / 24).toISOString(),
       lastSeenAt: later.toISOString(),
-      exportedAt: "2026-10-21T02:00:00.000Z",
+      exportedAt: atOffset(DAY / 12).toISOString(),
     });
     expect((await readdir(join(tmp, "data"))).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+  });
+
+  it("rejects a malformed store file", async () => {
+    const path = join(tmp, "bad.json");
+    await writeFile(path, JSON.stringify({ "shopee:1": { id: "shopee:1", itemId: "../x" } }));
+    await expect(loadStore(path)).rejects.toThrow(/not a valid product map/);
+    await writeFile(path, "[]");
+    await expect(loadStore(path)).rejects.toThrow(/not a valid product map/);
   });
 
   it("returns an empty map when the file is missing", async () => {
     expect(await loadStore(join(tmp, "none.json"))).toEqual({});
   });
 });
-
-/** Same rules as make-clip's loadProduct (not exported there). */
-async function loadLikeMakeClip(dir: string) {
-  const p = JSON.parse(await readFile(join(dir, "product.json"), "utf8"));
-  const images = (await readdir(dir)).filter((f) => /^\d+\.(jpe?g|png|webp)$/i.test(f)).sort((a, b) => parseInt(a) - parseInt(b));
-  return { title: p.title as string, price: p.price, images };
-}
 
 describe("exportProduct", () => {
   const okFetch = () =>
@@ -146,9 +165,9 @@ describe("exportProduct", () => {
       affiliateLink: "https://example.test/aff/FAKE9000001",
       productId: "shopee:9000001",
     });
-    const loaded = await loadLikeMakeClip(res.dir);
-    expect(loaded.title).toBe(p.title);
-    expect(loaded.images).toEqual(["1.jpg", "2.png", "3.png", "4.png"]);
+    const loaded = await loadProduct(res.dir);
+    expect(loaded.product.title).toBe(p.title);
+    expect(loaded.images.map((f) => f.split("/").pop())).toEqual(["1.jpg", "2.png", "3.png", "4.png"]);
     expect((await readdir(samplesDir())).filter((f) => f.startsWith("."))).toEqual([]);
   });
 
@@ -160,6 +179,8 @@ describe("exportProduct", () => {
     expect(res.skipped).toHaveLength(3);
     expect(isAllowedImageUrl("https://evil.example/a.jpg")).toBe(false);
     expect(isAllowedImageUrl("https://a.img.susercontent.com/x")).toBe(true);
+    expect(isAllowedImageUrl("https://a.susercontent.com@evil.com/x")).toBe(false);
+    expect(isAllowedImageUrl("https://a.susercontent.com:8443/x")).toBe(false);
   });
 
   it("fails and leaves no folder when no image is usable (bad magic, oversize, http error)", async () => {
@@ -176,10 +197,27 @@ describe("exportProduct", () => {
     const deps = { samplesDir: samplesDir(), fetchImpl: okFetch() as unknown as typeof fetch };
     const { dir } = await exportProduct(p, deps);
     await writeFile(join(dir, "mine.txt"), "keep");
+    await expect(exportProduct(p, deps)).rejects.toBeInstanceOf(ExportExistsError);
     await expect(exportProduct(p, deps)).rejects.toThrow(/already exists.*--force/);
     expect(await readFile(join(dir, "mine.txt"), "utf8")).toBe("keep");
     await exportProduct(p, { ...deps, force: true });
     expect(await readdir(dir)).not.toContain("mine.txt");
+    expect((await readdir(samplesDir())).filter((f) => f.includes(".old-") || f.startsWith("."))).toEqual([]);
+  });
+
+  it("two concurrent exports of one product: one wins, the other is ExportExistsError", async () => {
+    const p = byId("shopee:9000001");
+    const deps = { samplesDir: samplesDir(), fetchImpl: okFetch() as unknown as typeof fetch };
+    const r = await Promise.allSettled([exportProduct(p, deps), exportProduct(p, deps)]);
+    expect(r.filter((x) => x.status === "fulfilled")).toHaveLength(1);
+    const lost = r.find((x) => x.status === "rejected") as PromiseRejectedResult;
+    expect(lost.reason).toBeInstanceOf(ExportExistsError);
+    expect((await readdir(samplesDir())).filter((f) => f.startsWith("."))).toEqual([]);
+  });
+
+  it("slugFor rejects a non-numeric item id", () => {
+    expect(slugFor({ itemId: "123" })).toBe("shopee-123");
+    expect(() => slugFor({ itemId: "../x" })).toThrow(/digits/);
   });
 });
 
@@ -208,5 +246,15 @@ describe("research:pick script", () => {
     await pickMain(["--top", "10"], deps);
     expect(lines.join("\n")).not.toContain("shopee:9000002");
     await expect(pickMain(["--export", "1"], deps)).rejects.toThrow(/unknown product/);
+  });
+});
+
+describe("writeAtomic", () => {
+  it("uses a unique temp name per call and leaves none behind", async () => {
+    const { writeAtomic } = await import("../../src/pipeline/job.js");
+    const path = join(tmp, "x.json");
+    await Promise.all(Array.from({ length: 20 }, (_, i) => writeAtomic(path, String(i))));
+    expect((await readdir(tmp)).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    expect(Number(await readFile(path, "utf8"))).toBeLessThan(20);
   });
 });

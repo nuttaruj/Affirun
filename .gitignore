@@ -8,3 +8,7 @@ backend/samples
 backend/test/.out/
 backend/.vitest/
 backend/data/
+extension/node_modules
+extension/.output
+extension/.wxt
+extension/.vitest/

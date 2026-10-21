@@ -27,7 +27,7 @@ export interface MakeClipDeps {
   captions?: boolean;
 }
 
-async function loadProduct(dir: string): Promise<{ product: ProductInput; images: string[] }> {
+export async function loadProduct(dir: string): Promise<{ product: ProductInput; images: string[] }> {
   const p = JSON.parse(await readFile(join(dir, "product.json"), "utf8")) as Partial<ProductInput>;
   if (!p.title) throw new Error(`${dir}/product.json has no title`);
   const images = (await readdir(dir))

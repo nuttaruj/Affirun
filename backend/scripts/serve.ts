@@ -1,8 +1,6 @@
 import { pathToFileURL } from "node:url";
-import { createApp } from "../src/server/app.js";
+import { HOST, createApp, listenLoopback } from "../src/server/app.js";
 import { DEFAULT_DATA_DIR, loadOrCreateToken } from "../src/server/auth.js";
-
-const HOST = "127.0.0.1";
 
 async function main(): Promise<void> {
   const port = Number(process.env.AFFIRUN_PORT ?? 8787);
@@ -11,7 +9,9 @@ async function main(): Promise<void> {
   if (created) console.log(`pair token (shown once; also in backend/data/token): ${token}`);
   const extensionId = process.env.AFFIRUN_EXTENSION_ID?.trim() || undefined;
   const server = createApp({ token, dataDir: DEFAULT_DATA_DIR, extensionId });
-  server.listen(port, HOST, () => console.log(`affirun api on http://${HOST}:${port}`));
+  if (!extensionId) console.warn("warning: AFFIRUN_EXTENSION_ID is not set; any browser extension holding the token is accepted. Set it to your extension id.");
+  await listenLoopback(server, port);
+  console.log(`affirun api on http://${HOST}:${port}`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
