@@ -1,0 +1,198 @@
+import { describe, expect, it } from "vitest";
+import { estimate } from "../../lib/clip/cost";
+import type { ClipJob, ClipProgress } from "../../lib/clip/job";
+import { ClipRefusedError, resumeJobs, runClip } from "../../lib/clip/run";
+import { getJob, getVideo, putJob, upsertProducts } from "../../lib/db";
+import { KEY, MP4, planJson, product, setup } from "./fake";
+
+describe("estimate", () => {
+  it("returns the real length and an estimated USD, sending nothing", () => {
+    const e = estimate(20);
+    expect(e).toMatchObject({ seconds: 20, segments: 2, estimated: true, allowed: true });
+    expect(e.usd).toBeCloseTo((20 * 5792 * 17.5) / 1e6 + 0.01, 6);
+    expect(estimate(15)).toMatchObject({ seconds: 20, segments: 2 });
+    expect(estimate(10)).toMatchObject({ seconds: 10, segments: 1 });
+    expect(estimate(40)).toMatchObject({ seconds: 40, segments: 4, allowed: true });
+    expect(estimate(41).allowed).toBe(false);
+    expect(estimate(0).allowed).toBe(false);
+  });
+});
+
+describe("runClip", () => {
+  it("20 s: planner 1 + submit 1 + extend 1 in order; extend uses the previous id; key only in headers", async () => {
+    const { db, fake, deps } = await setup({ segments: 2 });
+    const events: ClipProgress[] = [];
+    const r = await runClip(product(), { seconds: 20, confirm: true }, { ...deps, onProgress: (p) => events.push(p) });
+    expect(r.state).toBe("done");
+    expect(r.blob?.size).toBe(MP4.length);
+    expect(r.caption).toBe("คำบรรยายโพสต์");
+    expect(r.hashtags).toEqual(["#รีวิว"]);
+    expect(r.costEstimated).toBe(true);
+    // planner (1000*0.75 + 500*3.75)/1e6 + 2 segments x 57920 tok x 17.5/1e6
+    expect(r.costUsd).toBeCloseTo(0.002625 + 2 * 1.01360, 4);
+
+    const posts = fake.posts();
+    expect(posts.map((c) => new URL(c.url).pathname.replace("/v1beta", ""))).toEqual(["/models/gemini-3.8-flash:generateContent", "/interactions", "/interactions"]);
+    expect((posts[1]!.body as any).generation_config.video_config.task).toBe("image_to_video");
+    expect((posts[2]!.body as any).generation_config.video_config.task).toBe("extend");
+    expect((posts[2]!.body as any).previous_interaction_id).toBe("int-1");
+    expect((posts[1]!.body as any).response_format).toMatchObject({ aspect_ratio: "9:16", resolution: "720p" });
+
+    for (const c of fake.calls.filter((c) => new URL(c.url).hostname.endsWith("googleapis.com"))) {
+      expect(c.headers["x-goog-api-key"]).toBe(KEY);
+      expect(c.url).not.toContain(KEY);
+    }
+    for (const c of fake.calls.filter((c) => c.url.includes("susercontent"))) expect(c.headers["x-goog-api-key"]).toBeUndefined();
+    const job = (await getJob(db, "job-1")) as ClipJob;
+    expect(JSON.stringify(job)).not.toContain(KEY);
+    expect(job).toMatchObject({ state: "done", status: "done", itemId: "1", seconds: 20, costEstimated: true });
+    expect(job.segments.map((s) => s.interactionId)).toEqual(["int-1", "int-2"]);
+    expect((await getVideo(db, "job-1"))?.blob.size).toBe(MP4.length);
+    expect(events[0]).toMatchObject({ state: "planning", segmentsTotal: 2 });
+    expect(events.at(-1)).toMatchObject({ state: "done", segmentsDone: 2, segmentsTotal: 2 });
+  });
+
+  it("makes 0 requests unless confirm === true", async () => {
+    const { fake, deps } = await setup();
+    for (const confirm of [false, undefined, "true", 1] as unknown[]) {
+      await expect(runClip(product(), { seconds: 10, confirm: confirm as boolean }, deps)).rejects.toMatchObject({ code: "not_confirmed" });
+    }
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it("makes 0 requests for a length over 40 s (E6)", async () => {
+    const { db, fake, deps } = await setup();
+    await expect(runClip(product(), { seconds: 50, confirm: true }, deps)).rejects.toBeInstanceOf(ClipRefusedError);
+    await expect(runClip(product(), { seconds: 41, confirm: true }, deps)).rejects.toMatchObject({ code: "bad_length" });
+    expect(fake.calls).toHaveLength(0);
+    expect(await getJob(db, "job-1")).toBeUndefined();
+  });
+
+  it("a plan whose narration is not quoted fails with 0 video POSTs", async () => {
+    const bad = planJson(1);
+    bad.segments[0]!.videoPrompt = "no quote";
+    const { fake, deps } = await setup({ plan: bad });
+    const r = await runClip(product(), { seconds: 10, confirm: true }, deps);
+    expect(r.state).toBe("failed");
+    expect(r.reason).toContain("narration is not quoted");
+    expect(fake.interactionPosts()).toHaveLength(0);
+  });
+
+  it("crash after the extend was sent: resume polls, never resends (E4)", async () => {
+    let down = true;
+    const { db, fake, deps } = await setup({ segments: 2, getFails: (id) => down && id === "int-2" });
+    const r1 = await runClip(product(), { seconds: 20, confirm: true }, { ...deps, pollTimeoutMs: 500 });
+    expect(r1.state).toBe("generating");
+    expect(fake.interactionPosts()).toHaveLength(2);
+    const saved = (await getJob(db, "job-1")) as ClipJob;
+    expect(saved.segments.map((s) => s.interactionId)).toEqual(["int-1", "int-2"]);
+    expect(saved.segments[0]!.status).toBe("completed");
+
+    down = false;
+    const [r2] = await resumeJobs(deps);
+    expect(r2).toMatchObject({ jobId: "job-1", state: "done" });
+    expect(fake.interactionPosts()).toHaveLength(2);
+    expect(fake.posts().filter((c) => c.url.includes("generateContent"))).toHaveLength(1);
+  });
+
+  it("a segment left in 'submitting' without an id becomes needs_reconcile with 0 POSTs", async () => {
+    const { db, fake, deps } = await setup();
+    const job: ClipJob = {
+      id: "j", productId: "shopee:1", itemId: "1", status: "generating", createdAt: "x", seconds: 20, requestedSeconds: 20, state: "generating",
+      segments: [{ interactionId: "int-1", status: "completed" }, { status: "submitting" }], plan: { ...planJson(2) }, costUsd: 0, costEstimated: true,
+    };
+    await putJob(db, job);
+    const [r] = await resumeJobs(deps);
+    expect(r).toMatchObject({ jobId: "j", state: "needs_reconcile" });
+    expect(fake.posts()).toHaveLength(0);
+    expect(((await getJob(db, "j")) as ClipJob).state).toBe("needs_reconcile");
+    expect(await resumeJobs(deps)).toHaveLength(0);
+  });
+
+  it("an interrupted planning job fails on resume without any request", async () => {
+    const { db, fake, deps } = await setup();
+    await putJob(db, { id: "p", productId: "x", itemId: "1", status: "planning", createdAt: "x", seconds: 10, requestedSeconds: 10, state: "planning", segments: [{ status: "pending" }], costUsd: 0, costEstimated: true } as ClipJob);
+    const [r] = await resumeJobs(deps);
+    expect(r!.state).toBe("failed");
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it("429: backs off 1s,2s then succeeds on the 3rd try", async () => {
+    const { fake, deps, sleeps } = await setup({ postStatus: (n) => (n <= 2 ? 429 : undefined) });
+    const r = await runClip(product(), { seconds: 10, confirm: true }, deps);
+    expect(r.state).toBe("done");
+    expect(fake.interactionPosts()).toHaveLength(3);
+    expect(sleeps.slice(0, 2)).toEqual([1000, 2000]);
+  });
+
+  it("429 three times: pauses as generating with the segment pending, resume sends again", async () => {
+    const { db, fake, deps } = await setup({ postStatus: (n) => (n <= 3 ? 429 : undefined) });
+    await upsertProducts(db, [product()]);
+    const r = await runClip(product(), { seconds: 10, confirm: true }, deps);
+    expect(r.state).toBe("generating");
+    expect(r.reason).toContain("429");
+    expect(fake.interactionPosts()).toHaveLength(3);
+    expect(((await getJob(db, "job-1")) as ClipJob).segments[0]!.status).toBe("pending");
+    const [r2] = await resumeJobs(deps);
+    expect(r2!.state).toBe("done");
+    expect(fake.interactionPosts()).toHaveLength(4);
+  });
+
+  it("4xx: failed, no retry, server text redacted", async () => {
+    const { db, fake, deps } = await setup({ postStatus: () => 400 });
+    const r = await runClip(product(), { seconds: 10, confirm: true }, deps);
+    expect(r.state).toBe("failed");
+    expect(fake.interactionPosts()).toHaveLength(1);
+    expect(r.reason).toContain("[redacted]");
+    expect(JSON.stringify(await getJob(db, "job-1"))).not.toContain(KEY);
+  });
+
+  it("5xx after the send: needs_reconcile, never resent", async () => {
+    const { fake, deps } = await setup({ postStatus: () => 503 });
+    const r = await runClip(product(), { seconds: 10, confirm: true }, deps);
+    expect(r.state).toBe("needs_reconcile");
+    expect(fake.interactionPosts()).toHaveLength(1);
+    expect(await resumeJobs(deps)).toHaveLength(0);
+    expect(fake.interactionPosts()).toHaveLength(1);
+  });
+
+  it("decodes a uri video from googleapis with the key, and a redirect to another host drops the key", async () => {
+    const uri = "https://storage.googleapis.com/v/clip.mp4?sig=abc";
+    const a = await setup({ video: (id) => ({ id, status: "completed", steps: [{ type: "model_output", content: [{ type: "video", uri }] }] }) });
+    const r = await runClip(product(), { seconds: 10, confirm: true }, a.deps);
+    expect(r.blob?.size).toBe(MP4.length);
+    expect(a.fake.calls.find((c) => c.url === uri)?.headers["x-goog-api-key"]).toBe(KEY);
+
+    const hops: { url: string; key?: string }[] = [];
+    const b = await setup({ video: (id) => ({ id, status: "completed", steps: [{ type: "model_output", content: [{ type: "video", uri }] }] }) });
+    const inner = b.deps.fetchImpl!;
+    b.deps.fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url === uri) {
+        hops.push({ url, key: (init?.headers as Record<string, string>)["x-goog-api-key"] });
+        return new Response(null, { status: 302, headers: { location: "https://evil.example/steal.mp4" } });
+      }
+      if (url.startsWith("https://evil.example")) hops.push({ url, key: (init?.headers as Record<string, string>)["x-goog-api-key"] });
+      return inner(input, init);
+    }) as typeof fetch;
+    const r2 = await runClip(product(), { seconds: 10, confirm: true }, b.deps);
+    expect(r2.state).toBe("done");
+    expect(hops).toEqual([{ url: uri, key: KEY }, { url: "https://evil.example/steal.mp4", key: undefined }]);
+  });
+
+  it("rejects a product image from another host without fetching it", async () => {
+    const { fake, deps } = await setup();
+    await expect(runClip(product({ images: ["https://evil.example/a.png", "http://down.susercontent.com/a"] }), { seconds: 10, confirm: true }, deps)).rejects.toThrow(/no usable product image/);
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it("downloads at most 4 images and sends the first to the video model", async () => {
+    const imgs = Array.from({ length: 6 }, (_, i) => `https://down-th.img.susercontent.com/file/${i}`);
+    const { fake, deps } = await setup();
+    await runClip(product({ images: imgs }), { seconds: 10, confirm: true }, deps);
+    expect(fake.calls.filter((c) => c.url.includes("susercontent"))).toHaveLength(4);
+    const gen = fake.posts()[0]!.body as any;
+    expect(gen.contents[0].parts.filter((p: any) => p.inlineData)).toHaveLength(4);
+    expect(gen.contents[0].parts[1].inlineData.mimeType).toBe("image/png");
+  });
+});

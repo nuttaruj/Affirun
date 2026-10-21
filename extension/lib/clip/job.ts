@@ -1,0 +1,62 @@
+import type { Job } from "../db";
+import type { SegmentedPlan } from "../plan/schema";
+
+export type JobState = "planning" | "generating" | "done" | "failed" | "needs_reconcile";
+export type SegmentStatus = "pending" | "submitting" | "submitted" | "completed" | "failed";
+
+export interface ClipSegment {
+  /** Saved before the first poll: a rerun polls it and never resends. */
+  interactionId?: string;
+  status: SegmentStatus;
+  /** Estimated USD of this segment once completed. */
+  costUsd?: number;
+}
+
+/** Stored in the `jobs` store. It never holds the API key. */
+export interface ClipJob extends Job {
+  itemId: string;
+  /** Real length: 10 + (segments - 1) x 10. */
+  seconds: number;
+  requestedSeconds: number;
+  state: JobState;
+  segments: ClipSegment[];
+  plan?: SegmentedPlan;
+  plannerCostUsd?: number;
+  /** planner + completed segments, always an estimate. */
+  costUsd: number;
+  costEstimated: true;
+  reason?: string;
+  /** Id of the VideoRecord (equals the job id) once done. */
+  videoId?: string;
+}
+
+export interface ClipProgress {
+  jobId: string;
+  state: JobState;
+  segmentsDone: number;
+  segmentsTotal: number;
+  message?: string;
+}
+
+export interface ClipResult {
+  jobId: string;
+  state: JobState;
+  seconds: number;
+  /** Present when state is "done". */
+  blob?: Blob;
+  caption?: string;
+  hashtags?: string[];
+  costUsd: number;
+  costEstimated: true;
+  reason?: string;
+}
+
+export const segmentsDone = (j: ClipJob) => j.segments.filter((s) => s.status === "completed").length;
+
+export function totalCost(j: ClipJob): number {
+  return (j.plannerCostUsd ?? 0) + j.segments.reduce((a, s) => a + (s.costUsd ?? 0), 0);
+}
+
+export function isClipJob(j: Job): j is ClipJob {
+  return typeof j.itemId === "string" && Array.isArray(j.segments) && typeof j.state === "string";
+}
