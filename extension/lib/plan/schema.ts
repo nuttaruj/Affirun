@@ -12,7 +12,7 @@ export const OVERLAY_TITLE_MAX = 24;
 export const OVERLAY_CALLOUT_MAX = 16;
 export const OVERLAY_CALLOUTS_MIN = 2;
 export const OVERLAY_CALLOUTS_MAX = 4;
-/** Short Thai on-screen text: a title and 2..4 callouts. Written as normal text (e.g. "2 in 1"), not as spoken Thai. */
+/** Short Thai on-screen text: a title and up to 4 callouts (the model is asked for 2..4; over-long items are dropped, so fewer may remain, title "" = none). Written as normal text (e.g. "2 in 1"), not as spoken Thai. */
 export interface Overlay {
   title: string;
   callouts: string[];
@@ -25,7 +25,11 @@ export interface SegmentedPlan {
   overlay?: Overlay;
 }
 
-/** Sent to the model as responseJsonSchema; the same rules are enforced by parseSegmentedPlan (no zod in the extension). */
+/**
+ * Sent to the model as responseJsonSchema; the same rules are enforced by parseSegmentedPlan (no zod in the extension).
+ * No maxLength / minItems / maxItems anywhere: the overlay limits are in visible characters (graphemes), which JSON Schema cannot count,
+ * and a strict provider may reject those keywords. The overlay limits are stated in the prompt and applied by parseSegmentedPlan.
+ */
 export const segmentedPlanJsonSchema = {
   type: "object",
   properties: {
@@ -51,8 +55,13 @@ export const segmentedPlanJsonSchema = {
   additionalProperties: false,
 } as const;
 
-/** Length in characters (code points), the unit of every budget. */
+/** Length in characters (code points), the unit of the narration budgets. */
 export const len = (s: string) => [...s].length;
+const graphemes = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function" ? new Intl.Segmenter("th", { granularity: "grapheme" }) : null;
+/** Visible characters: a Thai vowel or tone mark counts with its letter. The unit of the overlay limits. Falls back to code points without Intl.Segmenter. */
+export const graphemeLen = (s: string) => (graphemes ? [...graphemes.segment(s)].length : Array.from(s).length);
+/** An overlay with no text left: there is nothing to render. */
+export const overlayIsEmpty = (o: Overlay) => o.title.trim() === "" && o.callouts.length === 0;
 export const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const nonEmpty = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 
@@ -73,11 +82,13 @@ export function parseSegmentedPlan(raw: unknown): { ok: true; plan: SegmentedPla
   let overlay: Overlay | undefined;
   if (raw.overlay !== undefined) {
     const o = raw.overlay;
-    if (!isObj(o) || !nonEmpty(o.title) || !Array.isArray(o.callouts) || !o.callouts.every(nonEmpty)) issues.push("overlay must be {title, callouts[]} of non-empty strings");
-    else if (len(o.title) > OVERLAY_TITLE_MAX) issues.push(`overlay.title ${len(o.title)} chars > ${OVERLAY_TITLE_MAX}`);
-    else if (o.callouts.length < OVERLAY_CALLOUTS_MIN || o.callouts.length > OVERLAY_CALLOUTS_MAX) issues.push(`overlay.callouts must have ${OVERLAY_CALLOUTS_MIN}..${OVERLAY_CALLOUTS_MAX} items`);
-    else if (o.callouts.some((c: string) => len(c) > OVERLAY_CALLOUT_MAX)) issues.push(`overlay.callouts each must be <= ${OVERLAY_CALLOUT_MAX} chars`);
-    else overlay = { title: o.title, callouts: o.callouts as string[] };
+    if (!isObj(o) || typeof o.title !== "string" || !Array.isArray(o.callouts) || !o.callouts.every((c) => typeof c === "string")) issues.push("overlay must be {title, callouts[]} of strings");
+    else {
+      // Cosmetic limits never fail a clip: an over-long or blank item is dropped, an over-long title cleared.
+      const title = graphemeLen(o.title) > OVERLAY_TITLE_MAX ? "" : o.title;
+      const callouts = (o.callouts as string[]).filter((c) => c.trim() !== "" && graphemeLen(c) <= OVERLAY_CALLOUT_MAX).slice(0, OVERLAY_CALLOUTS_MAX);
+      overlay = { title, callouts };
+    }
   }
   if (issues.length) return { ok: false, issues };
   return { ok: true, plan: { segments: segs, postCaption: raw.postCaption as string, hashtags: raw.hashtags as string[], ...(overlay ? { overlay } : {}) } };

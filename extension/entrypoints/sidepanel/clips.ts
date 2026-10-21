@@ -4,6 +4,7 @@ import { estimate, type Estimate } from "../../lib/clip/cost";
 import { isClipJob, type ClipJob, type JobState, type ClipProgress, type ClipResult } from "../../lib/clip/job";
 import { QUEUE_LOCK, tryLock } from "../../lib/clip/locks";
 import { QUOTA_FAILURE_RE } from "../../lib/plan/retry";
+import { overlayIsEmpty } from "../../lib/plan/schema";
 import { createQueue, type ClipQueue, type QueueArea, type QueueItem } from "../../lib/clip/queue";
 import { CLIP_SECONDS, type ClipDefaults, type ResolvedStyle } from "../../lib/style/catalog";
 import { resolveStyle } from "../../lib/style/resolve";
@@ -230,7 +231,7 @@ export function createClipController(env: ClipEnv) {
   /**
    * Text on a clip that has just reached done. The raw clip is already stored and shown; on success the view switches to a second,
    * stored clip with the text, and that is the one downloaded. On any failure the raw clip stays and the reason says so.
-   * Runs locally: no request is made. Skipped for "none", for a plan without overlay, and for a clip already downloaded.
+   * Runs locally: no request is made. Skipped for "none", for a plan without overlay or with an empty one (every item dropped), and for a clip already downloaded.
    */
   async function addOverlay(productId: string, itemId: string, jobId: string, raw: Blob): Promise<void> {
     let job: Awaited<ReturnType<typeof getJob>>;
@@ -242,7 +243,7 @@ export function createClipController(env: ClipEnv) {
     if (!job || !isClipJob(job) || job.downloadedAt) return;
     const textStyle = job.style?.text;
     const overlay = job.plan?.overlay;
-    if (!textStyle || textStyle === "none" || !overlay) return;
+    if (!textStyle || textStyle === "none" || !overlay || overlayIsEmpty(overlay)) return;
     const shown = views.get(productId);
     if (!shown || shown.jobId !== jobId) return;
     set({ ...shown, message: "กำลังใส่ตัวหนังสือ" });
@@ -621,7 +622,7 @@ export function createClipController(env: ClipEnv) {
             if (vid && !disposed) {
               set({ ...base, phase: "done", message: STATE_TEXT.done!, blobUrl: mkUrl(vid.blob), caption: j.plan?.postCaption, hashtags: j.plan?.hashtags, ...(j.reason ? { reason: j.reason } : {}) });
               // A render cut short by a closed panel left a raw clip, no text and no download: try once more (below, after the resume), then download whichever clip we end up with.
-              if (!j.downloadedAt && !j.overlayVideoId && j.style && j.style.text !== "none" && j.plan?.overlay) overlayRetries.push({ productId: j.productId, itemId: j.itemId, jobId: j.id, blob: vid.blob });
+              if (!j.downloadedAt && !j.overlayVideoId && j.style && j.style.text !== "none" && j.plan?.overlay && !overlayIsEmpty(j.plan.overlay)) overlayRetries.push({ productId: j.productId, itemId: j.itemId, jobId: j.id, blob: vid.blob });
             }
           }
         }

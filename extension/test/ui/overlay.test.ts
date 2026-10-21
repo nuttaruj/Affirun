@@ -91,6 +91,19 @@ describe("overlay in the controller (fake renderer)", () => {
     expect(fake.calls).toHaveLength(0);
   });
 
+  it("every overlay item dropped (empty overlay): the renderer is never called and the raw clip is downloaded", async () => {
+    const render = vi.fn<OverlayRenderer>(async () => WITH_TEXT);
+    const plan = { segments: [], postCaption: "c", hashtags: [], overlay: { title: "", callouts: [] } };
+    const { env, urls } = await mk("promo", { renderOverlay: render }, { plan });
+    const c = createClipController(env);
+    await c.confirm(product(), 20);
+    expect(render).not.toHaveBeenCalled();
+    const v = c.views.get("shopee:1")!;
+    expect(urls.get(v.blobUrl!)).toBe(RAW);
+    expect(v.reason).toBeUndefined();
+    expect(env.download).toHaveBeenCalledTimes(1);
+  });
+
   it("text style none, or a job with no style: the renderer is never called and the raw clip is downloaded", async () => {
     for (const text of ["none", undefined] as const) {
       const render = vi.fn<OverlayRenderer>(async () => WITH_TEXT);

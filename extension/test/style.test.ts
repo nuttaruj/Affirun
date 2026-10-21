@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { segmentedSystemPrompt, userText } from "../lib/plan/prompt";
-import { OVERLAY_CALLOUT_MAX, OVERLAY_TITLE_MAX, parseSegmentedPlan } from "../lib/plan/schema";
+import { OVERLAY_CALLOUT_MAX, OVERLAY_TITLE_MAX, graphemeLen, parseSegmentedPlan, segmentedPlanJsonSchema } from "../lib/plan/schema";
 import { ANIMAL_KINDS, DEFAULT_CLIP_DEFAULTS, GENDERS, AGES, SCENES, TEXT_STYLES, TONES, type Character, type ClipDefaults, type ResolvedStyle } from "../lib/style/catalog";
 import { characterText, handsText, resolveStyle, styleProblem } from "../lib/style/resolve";
 import { CLIP_DEFAULTS_FIELD, cleanClipDefaults, getClipDefaults, setClipDefaults } from "../lib/settings";
@@ -112,8 +112,8 @@ describe("segmentedSystemPrompt", () => {
     expect(p).toContain('"2 in 1" -> "ทูอินวัน"');
     expect(p).toContain("no Latin letters at all");
     expect(p).toContain("Never claim benefits");
-    expect(p).toContain(`at most ${OVERLAY_TITLE_MAX} characters`);
-    expect(p).toContain(`at most ${OVERLAY_CALLOUT_MAX} characters each`);
+    expect(p).toContain(`at most ${OVERLAY_TITLE_MAX} visible characters (ตัวอักษรที่มองเห็น)`);
+    expect(p).toContain(`at most ${OVERLAY_CALLOUT_MAX} visible characters each`);
     expect(p).toContain("exactly as in its `narration`");
   });
 
@@ -142,17 +142,34 @@ describe("overlay schema", () => {
     expect(parseSegmentedPlan({ ...base, overlay: { title: "2 in 1", callouts: ["a", "b"] } })).toMatchObject({ ok: true, plan: { overlay: { title: "2 in 1" } } });
     expect(parseSegmentedPlan({ ...base, overlay: { title: "ก".repeat(OVERLAY_TITLE_MAX), callouts: ["ก".repeat(OVERLAY_CALLOUT_MAX), "b", "c", "d"] } }).ok).toBe(true);
   });
-  it("rejects a bad overlay", () => {
-    for (const overlay of [
-      { title: "", callouts: ["a", "b"] },
-      { title: "ก".repeat(OVERLAY_TITLE_MAX + 1), callouts: ["a", "b"] },
-      { title: "t", callouts: ["a"] },
-      { title: "t", callouts: ["a", "b", "c", "d", "e"] },
-      { title: "t", callouts: ["a", "ก".repeat(OVERLAY_CALLOUT_MAX + 1)] },
-      { title: "t", callouts: ["a", 1] },
-      "x",
-    ])
+  it("rejects an overlay that is not {title, callouts[]} of strings", () => {
+    for (const overlay of [{ title: "t", callouts: ["a", 1] }, { title: 5, callouts: ["a", "b"] }, { title: "t" }, "x"])
       expect(parseSegmentedPlan({ ...base, overlay }).ok).toBe(false);
+  });
+  it("counts a Thai string with vowel and tone marks in visible characters (graphemes), not code points", () => {
+    expect([..."ไม่เป็นสนิม"].length).toBe(11);
+    expect(graphemeLen("ไม่เป็นสนิม")).toBe(8);
+    expect(graphemeLen("abc")).toBe(3);
+    // 17 code points but 12 graphemes: within the callout limit
+    const marked = "ก็ก็ก็ก็ก็ก็ก็ก็ก็ก็ก็ก็";
+    expect([...marked].length).toBeGreaterThan(OVERLAY_CALLOUT_MAX);
+    expect(graphemeLen(marked)).toBeLessThanOrEqual(OVERLAY_CALLOUT_MAX);
+    expect(parseSegmentedPlan({ ...base, overlay: { title: "t", callouts: [marked, "b"] } })).toMatchObject({ ok: true, plan: { overlay: { callouts: [marked, "b"] } } });
+  });
+  it("drops an over-long callout instead of failing", () => {
+    const long = "ก".repeat(OVERLAY_CALLOUT_MAX + 1);
+    expect(parseSegmentedPlan({ ...base, overlay: { title: "t", callouts: ["a", long, "b"] } })).toMatchObject({ ok: true, plan: { overlay: { title: "t", callouts: ["a", "b"] } } });
+  });
+  it("clears an over-long title instead of failing", () => {
+    expect(parseSegmentedPlan({ ...base, overlay: { title: "ก".repeat(OVERLAY_TITLE_MAX + 1), callouts: ["a", "b"] } })).toMatchObject({ ok: true, plan: { overlay: { title: "", callouts: ["a", "b"] } } });
+  });
+  it("keeps what remains: fewer than 2 callouts is fine; everything dropped is an empty overlay; extra callouts beyond 4 are cut", () => {
+    expect(parseSegmentedPlan({ ...base, overlay: { title: "", callouts: ["a"] } })).toMatchObject({ ok: true, plan: { overlay: { title: "", callouts: ["a"] } } });
+    expect(parseSegmentedPlan({ ...base, overlay: { title: "ก".repeat(30), callouts: ["ก".repeat(30)] } })).toMatchObject({ ok: true, plan: { overlay: { title: "", callouts: [] } } });
+    expect(parseSegmentedPlan({ ...base, overlay: { title: "t", callouts: ["a", "b", "c", "d", "e"] } })).toMatchObject({ ok: true, plan: { overlay: { callouts: ["a", "b", "c", "d"] } } });
+  });
+  it("the JSON schema sent to Gemini and OpenRouter (strict) has no length / count keywords", () => {
+    expect(JSON.stringify(segmentedPlanJsonSchema)).not.toMatch(/maxLength|minLength|minItems|maxItems|pattern/);
   });
 });
 

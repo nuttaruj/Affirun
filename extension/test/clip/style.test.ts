@@ -130,6 +130,32 @@ describe("post-validation: one re-plan, then fail before any video POST", () => 
     expect(fake.interactionPosts()).toHaveLength(0);
   });
 
+  it("an over-long callout is dropped: success, 1 planner POST, the video goes on", async () => {
+    const { db, fake, deps } = await setup({ plan: plan("สวัสดีครับ", { title: "ที่ครอบ", callouts: ["เบา", "ก".repeat(17), "ทน"] }) });
+    const r = await runClip(product(), { seconds: 10, confirm: true, style: style() }, deps);
+    expect(r.state).toBe("done");
+    expect(fake.plannerPosts()).toHaveLength(1);
+    expect(fake.interactionPosts().length).toBeGreaterThan(0);
+    expect(((await getJob(db, "job-1")) as ClipJob).plan?.overlay).toEqual({ title: "ที่ครอบ", callouts: ["เบา", "ทน"] });
+  });
+
+  it("an over-long title is cleared: success, 1 planner POST", async () => {
+    const { db, fake, deps } = await setup({ plan: plan("สวัสดีครับ", { title: "ก".repeat(25), callouts: ["เบา", "ทน"] }) });
+    const r = await runClip(product(), { seconds: 10, confirm: true, style: style() }, deps);
+    expect(r.state).toBe("done");
+    expect(fake.plannerPosts()).toHaveLength(1);
+    expect(((await getJob(db, "job-1")) as ClipJob).plan?.overlay).toEqual({ title: "", callouts: ["เบา", "ทน"] });
+  });
+
+  it("a banned word in an over-long callout is dropped with it, but one in a kept callout still re-plans", async () => {
+    const dropped = await setup({ plan: plan("สวัสดีครับ", { title: "ที่ครอบ", callouts: ["เบา", "ดีที่สุด" + "ก".repeat(20)] }) });
+    expect((await runClip(product(), { seconds: 10, confirm: true, style: style({ banned: ["ดีที่สุด"] }) }, dropped.deps)).state).toBe("done");
+    expect(dropped.fake.plannerPosts()).toHaveLength(1);
+    const kept = await setup({ plan: plan("สวัสดีครับ", { title: "ที่ครอบ", callouts: ["เบา", "ดีที่สุด"] }) });
+    expect((await runClip(product(), { seconds: 10, confirm: true, style: style({ banned: ["ดีที่สุด"] }) }, kept.deps)).state).toBe("failed");
+    expect(kept.fake.plannerPosts()).toHaveLength(2);
+  });
+
   it("a banned word that goes away on the re-plan carries on to the video", async () => {
     const { fake, deps } = await setup({ planAt: (n) => (n === 1 ? plan("ดีที่สุดในโลก") : plan("สวัสดีครับ")) });
     const r = await runClip(product(), { seconds: 10, confirm: true, style: style({ banned: ["ดีที่สุด"] }) }, deps);

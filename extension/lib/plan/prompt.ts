@@ -62,7 +62,7 @@ export function segmentedSystemPrompt(p: SegmentedPromptParams): string {
     ...(banned.length ? [`Banned words, never to appear in \`narration\`, \`overlay\`, \`postCaption\` or \`hashtags\` (JSON list): ${JSON.stringify(banned)}.`] : []),
     style.text === "none"
       ? `No on-screen text is shown for this clip, so \`overlay\` is not used and is not checked: give the shortest valid value (a title and ${OVERLAY_CALLOUTS_MIN} callouts) and do not spend effort on it.`
-      : `\`overlay\` is short on-screen Thai text: \`title\` at most ${OVERLAY_TITLE_MAX} characters and \`callouts\` ${OVERLAY_CALLOUTS_MIN} to ${OVERLAY_CALLOUTS_MAX} items of at most ${OVERLAY_CALLOUT_MAX} characters each. It is normal written text (the written form such as "2 in 1" is fine here), not spoken Thai, and must not claim anything outside the product data. Overlay style: ${textStyle}.`,
+      : `\`overlay\` is short on-screen Thai text: \`title\` at most ${OVERLAY_TITLE_MAX} visible characters (ตัวอักษรที่มองเห็น) and \`callouts\` ${OVERLAY_CALLOUTS_MIN} to ${OVERLAY_CALLOUTS_MAX} items of at most ${OVERLAY_CALLOUT_MAX} visible characters each; a vowel or tone mark counts together with its letter, so count what a reader sees, not code points. An item over the limit is dropped from the video. It is normal written text (the written form such as "2 in 1" is fine here), not spoken Thai, and must not claim anything outside the product data. Overlay style: ${textStyle}.`,
     "`postCaption` is a Thai post caption; `hashtags` is a list of relevant hashtags.",
     "Use the brand spelling given in the data exactly, if provided.",
   ].join("\n");
