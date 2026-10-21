@@ -1,6 +1,8 @@
 import type { GeminiChat, InlineImage } from "../gemini/chat";
-import { DEFAULT_MAX_THAI_CHARS_PER_SECOND, segmentBudget, segmentedSystemPrompt, userText } from "./prompt";
-import { parseSegmentedPlan, segmentedPlanJsonSchema, type ProductInput, type SegmentedPlan } from "./schema";
+import { LEGACY_STYLE, type ResolvedStyle } from "../style/catalog";
+import { sceneCharacterText } from "../style/resolve";
+import { DEFAULT_MAX_THAI_CHARS_PER_SECOND, bannedOf, segmentBudget, segmentFloor, segmentedSystemPrompt, tableOf, tableText, userText } from "./prompt";
+import { len, parseSegmentedPlan, segmentedPlanJsonSchema, type ProductInput, type SegmentedPlan } from "./schema";
 
 export class PlanError extends Error {
   constructor(readonly reason: string) {
@@ -21,15 +23,82 @@ export function segmentCount(seconds: number): number {
 /** The length the model really produces: 10 + (segments - 1) x 10. */
 export const realSeconds = (segments: number) => DEFAULT_BASE_SECONDS + (segments - 1) * DEFAULT_EXTEND_SECONDS;
 
-const len = (s: string) => [...s].length;
+export type ContentProblem = "banned" | "latin" | "pronunciation" | "short" | "long" | "character";
+export const CONTENT_REASON: Record<ContentProblem, string> = {
+  banned: "มีคำต้องห้ามในบท",
+  latin: "บทยังมีคำภาษาอังกฤษ",
+  pronunciation: "บทไม่ใช้คำอ่านตามตาราง",
+  short: "บทสั้นเกินไป",
+  long: "บทยาวเกินไป",
+  character: "พรอมต์ไม่มีคำบรรยายตัวละครตามที่กำหนด",
+};
+
+/**
+ * A well-formed plan whose words break the style rules. Every failed check is listed (`problems`, in a fixed order; the first gives the reason).
+ * The one error the caller may answer with a single re-plan; `feedback` tells the model everything to fix (names the user's own terms, never the model's text).
+ * `costUsd` is what the rejected planner call cost (null = unknown), so the caller can still count it.
+ */
+export class PlanContentError extends PlanError {
+  constructor(readonly problems: ContentProblem[], readonly feedback: string, readonly costUsd: number | null = null) {
+    super(CONTENT_REASON[problems[0]!]);
+    this.name = "PlanContentError";
+  }
+  get problem(): ContentProblem {
+    return this.problems[0]!;
+  }
+}
+
+/** Case-insensitive substring match; blank entries are ignored. */
+const hits = (text: string, words: string[]) => words.map((w) => w.trim()).filter((w) => w !== "" && text.toLowerCase().includes(w.toLowerCase()));
+
+/** Written forms of the table still in the narration once every correct spoken form is taken out (a spoken form may contain its written form). */
+function unspoken(narration: string, table: { written: string; spoken: string }[]): string[] {
+  const rest = [...table].sort((a, b) => len(b.spoken) - len(a.spoken)).reduce((t, x) => t.split(x.spoken).join(""), narration);
+  return hits(rest, table.map((x) => x.written));
+}
+
+/** Runs every content check; returns the problems found (none = fine) with one feedback text for all of them. */
+function contentProblems(plan: SegmentedPlan, style: ResolvedStyle, sp: Parameters<typeof segmentFloor>[1]): { problems: ContentProblem[]; feedback: string } {
+  const problems: ContentProblem[] = [];
+  const notes: string[] = [];
+  const add = (p: ContentProblem, note: string) => {
+    problems.push(p);
+    notes.push(note);
+  };
+  const banned = bannedOf(style);
+  const table = tableOf(style);
+  const narration = plan.segments.map((s) => s.narration).join("\n");
+  // The overlay is not shown when the text style is none, so it is not checked then. The caption and hashtags are posted publicly: always checked.
+  const overlay = plan.overlay && style.text !== "none" ? [plan.overlay.title, ...plan.overlay.callouts] : [];
+  const bad = hits([narration, ...overlay, plan.postCaption, ...plan.hashtags].join("\n"), banned);
+  if (bad.length) add("banned", `these banned words appeared: ${JSON.stringify(bad)}. Do not use them in narration, overlay, postCaption or hashtags.`);
+  if (/[A-Za-z]/.test(narration)) add("latin", "narration contained Latin letters. Write every word in Thai letters, phonetically, using the pronunciation table where it has the word.");
+  const written = unspoken(narration, table);
+  if (written.length) add("pronunciation", `narration used the written form ${JSON.stringify(written)} instead of the spoken form from the pronunciation table.`);
+  const ranges = plan.segments.map((_, k) => `segment ${k}: ${segmentFloor(k, sp)}-${segmentBudget(k, sp)} characters`).join("; ");
+  const short = plan.segments.flatMap((s, k) => (len(s.narration) < segmentFloor(k, sp) ? [`segment ${k} has ${len(s.narration)}`] : []));
+  if (short.length) add("short", `narration is too short to fill its time (${short.join("; ")}). Allowed range: ${ranges}. Never repeat a sentence to fill time.`);
+  const long = plan.segments.flatMap((s, k) => (len(s.narration) > segmentBudget(k, sp) ? [`segment ${k} has ${len(s.narration)}`] : []));
+  if (long.length) add("long", `narration is too long for its time (${long.join("; ")}). Allowed range: ${ranges}.`);
+  const who = sceneCharacterText(style.scene, style.character);
+  const lacking = who ? plan.segments.flatMap((s, k) => (s.videoPrompt.includes(who) ? [] : [k])) : [];
+  if (lacking.length) add("character", `videoPrompt of segment(s) ${lacking.join(", ")} lacks the character description. Copy it word for word: ${who}`);
+  if (problems.length && table.length) notes.push(`Pronunciation table (written -> spoken): ${tableText(table)}.`);
+  if (problems.length && banned.length) notes.push(`Banned words: ${JSON.stringify(banned)}.`);
+  return { problems, feedback: notes.join(" ") };
+}
 
 export interface PlanOptions {
   segments: number;
   maxThaiCharsPerSecond?: number;
   timeoutMs?: number;
+  /** Absent = the style used before styles existed. */
+  style?: ResolvedStyle;
+  /** Why the previous answer was rejected; sent in the user message of a re-plan. */
+  feedback?: string;
 }
 
-/** Exactly one chat call; the result is validated, never repaired or retried. */
+/** Exactly one chat call; the result is validated, never repaired or retried here. */
 export async function planFull(
   chat: GeminiChat,
   product: ProductInput,
@@ -43,10 +112,11 @@ export async function planFull(
     baseSeconds: DEFAULT_BASE_SECONDS,
     extendSeconds: DEFAULT_EXTEND_SECONDS,
     maxThaiCharsPerSecond: opts.maxThaiCharsPerSecond ?? DEFAULT_MAX_THAI_CHARS_PER_SECOND,
+    ...(opts.style ? { style: opts.style } : {}),
   };
   const { text, costUsd } = await chat.planJson({
     system: segmentedSystemPrompt(sp),
-    user: userText(product),
+    user: userText(product, opts.feedback),
     images,
     schema: segmentedPlanJsonSchema,
     timeoutMs: opts.timeoutMs,
@@ -64,8 +134,10 @@ export async function planFull(
   if (plan.segments.length !== count) throw new PlanError(`segments ${plan.segments.length} != expected ${count}`);
   plan.segments.forEach((s, k) => {
     if (!s.videoPrompt.includes(`"${s.narration}"`)) throw new PlanError(`segment ${k}: narration is not quoted verbatim (in double quotes) in videoPrompt`);
-    const budget = segmentBudget(k, sp);
-    if (len(s.narration) > budget) throw new PlanError(`segment ${k}: narration ${len(s.narration)} chars > budget ${budget}`);
   });
+  const style = opts.style ?? LEGACY_STYLE;
+  if (!plan.overlay && style.text !== "none") throw new PlanError("schema violation: overlay is missing");
+  const found = contentProblems(plan, style, sp);
+  if (found.problems.length) throw new PlanContentError(found.problems, found.feedback, costUsd);
   return { plan, costUsd };
 }

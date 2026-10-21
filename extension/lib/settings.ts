@@ -1,3 +1,21 @@
+import { isObj, len } from "./plan/schema";
+import {
+  AGES,
+  ANIMAL_KINDS,
+  CLIP_SECONDS,
+  DEFAULT_CLIP_DEFAULTS,
+  GENDERS,
+  MAX_ENTRY_CHARS,
+  MAX_LIST_ENTRIES,
+  RANDOM,
+  SCENES,
+  TEXT_STYLES,
+  TONES,
+  type Character,
+  type ClipDefaults,
+  type Pronunciation,
+} from "./style/catalog";
+
 export const GEMINI_KEY_FIELD = "geminiKey";
 export const KEY_TEST_TIMEOUT_MS = 15_000;
 export const MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1";
@@ -46,6 +64,59 @@ export async function getOpenRouterModel(area: Area = chrome.storage.local): Pro
 
 export async function setOpenRouterModel(model: string, area: Area = chrome.storage.local): Promise<void> {
   await area.set({ [OPENROUTER_MODEL_FIELD]: model });
+}
+
+export const CLIP_DEFAULTS_FIELD = "clipDefaults";
+
+const oneOf = <T extends string>(v: unknown, ok: readonly T[], fallback: T): T => (ok.includes(v as T) ? (v as T) : fallback);
+function cleanCharacter(v: unknown): Character {
+  if (isObj(v) && v.type === "thai_person") return { type: "thai_person", gender: oneOf(v.gender, GENDERS, "female"), age: oneOf(v.age, AGES, "20s") };
+  if (isObj(v) && v.type === "animal_3d") return { type: "animal_3d", kind: oneOf(v.kind, ANIMAL_KINDS, "bear") };
+  return { type: "none" };
+}
+
+/** Stored JSON is untrusted: every field falls back to its default when missing or invalid. */
+export function cleanClipDefaults(v: unknown): ClipDefaults {
+  const d = DEFAULT_CLIP_DEFAULTS;
+  const o = isObj(v) ? v : {};
+  // Both lists go into every planner prompt: at most 50 entries, 40 characters each. A banned word is cut to 40 (a shorter word matches more, never less);
+  // a pair with a longer side is dropped, since half a pair would teach the wrong spelling.
+  const strings = (x: unknown) =>
+    Array.isArray(x)
+      ? x
+          .filter((s): s is string => typeof s === "string")
+          .map((s) => [...s.trim()].slice(0, MAX_ENTRY_CHARS).join(""))
+          .filter(Boolean)
+          .slice(0, MAX_LIST_ENTRIES)
+      : [];
+  const pairs = Array.isArray(o.pronunciations)
+    ? o.pronunciations
+        .flatMap((p): Pronunciation[] => {
+          if (!isObj(p) || typeof p.written !== "string" || typeof p.spoken !== "string") return [];
+          const written = p.written.trim();
+          const spoken = p.spoken.trim();
+          return written && spoken && len(written) <= MAX_ENTRY_CHARS && len(spoken) <= MAX_ENTRY_CHARS ? [{ written, spoken }] : [];
+        })
+        .slice(0, MAX_LIST_ENTRIES)
+    : [];
+  return {
+    scene: oneOf(o.scene, [...SCENES.map((s) => s.id), RANDOM], d.scene),
+    tone: oneOf(o.tone, [...TONES.map((t) => t.id), RANDOM], d.tone),
+    text: oneOf(o.text, [...TEXT_STYLES.map((t) => t.id), RANDOM], d.text),
+    seconds: (CLIP_SECONDS as readonly unknown[]).includes(o.seconds) ? (o.seconds as number) : d.seconds,
+    character: cleanCharacter(o.character),
+    banned: strings(o.banned),
+    pronunciations: pairs,
+  };
+}
+
+export async function getClipDefaults(area: Area = chrome.storage.local): Promise<ClipDefaults> {
+  return cleanClipDefaults((await area.get(CLIP_DEFAULTS_FIELD))[CLIP_DEFAULTS_FIELD]);
+}
+
+/** One JSON under one key; the value is cleaned before it is stored. */
+export async function setClipDefaults(d: ClipDefaults, area: Area = chrome.storage.local): Promise<void> {
+  await area.set({ [CLIP_DEFAULTS_FIELD]: cleanClipDefaults(d) });
 }
 
 export type KeyTestResult = { ok: true } | { ok: false; error: string };

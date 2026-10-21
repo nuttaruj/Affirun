@@ -8,11 +8,21 @@ export interface Segment {
   videoPrompt: string;
   narration: string;
 }
-/** One video prompt + Thai line per segment (segment 0 is the first clip, the rest are extensions). */
+export const OVERLAY_TITLE_MAX = 24;
+export const OVERLAY_CALLOUT_MAX = 16;
+export const OVERLAY_CALLOUTS_MIN = 2;
+export const OVERLAY_CALLOUTS_MAX = 4;
+/** Short Thai on-screen text: a title and 2..4 callouts. Written as normal text (e.g. "2 in 1"), not as spoken Thai. */
+export interface Overlay {
+  title: string;
+  callouts: string[];
+}
+/** One video prompt + Thai line per segment (segment 0 is the first clip, the rest are extensions). `overlay` is absent only on plans saved before styles existed. */
 export interface SegmentedPlan {
   segments: Segment[];
   postCaption: string;
   hashtags: string[];
+  overlay?: Overlay;
 }
 
 /** Sent to the model as responseJsonSchema; the same rules are enforced by parseSegmentedPlan (no zod in the extension). */
@@ -30,12 +40,20 @@ export const segmentedPlanJsonSchema = {
     },
     postCaption: { type: "string" },
     hashtags: { type: "array", items: { type: "string" } },
+    overlay: {
+      type: "object",
+      properties: { title: { type: "string" }, callouts: { type: "array", items: { type: "string" } } },
+      required: ["title", "callouts"],
+      additionalProperties: false,
+    },
   },
-  required: ["segments", "postCaption", "hashtags"],
+  required: ["segments", "postCaption", "hashtags", "overlay"],
   additionalProperties: false,
 } as const;
 
-const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+/** Length in characters (code points), the unit of every budget. */
+export const len = (s: string) => [...s].length;
+export const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const nonEmpty = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 
 /** Hand-written validation; returns the issues instead of throwing. */
@@ -52,6 +70,15 @@ export function parseSegmentedPlan(raw: unknown): { ok: true; plan: SegmentedPla
     });
   if (!nonEmpty(raw.postCaption)) issues.push("postCaption must be a non-empty string");
   if (!Array.isArray(raw.hashtags) || !raw.hashtags.every(nonEmpty)) issues.push("hashtags must be an array of non-empty strings");
+  let overlay: Overlay | undefined;
+  if (raw.overlay !== undefined) {
+    const o = raw.overlay;
+    if (!isObj(o) || !nonEmpty(o.title) || !Array.isArray(o.callouts) || !o.callouts.every(nonEmpty)) issues.push("overlay must be {title, callouts[]} of non-empty strings");
+    else if (len(o.title) > OVERLAY_TITLE_MAX) issues.push(`overlay.title ${len(o.title)} chars > ${OVERLAY_TITLE_MAX}`);
+    else if (o.callouts.length < OVERLAY_CALLOUTS_MIN || o.callouts.length > OVERLAY_CALLOUTS_MAX) issues.push(`overlay.callouts must have ${OVERLAY_CALLOUTS_MIN}..${OVERLAY_CALLOUTS_MAX} items`);
+    else if (o.callouts.some((c: string) => len(c) > OVERLAY_CALLOUT_MAX)) issues.push(`overlay.callouts each must be <= ${OVERLAY_CALLOUT_MAX} chars`);
+    else overlay = { title: o.title, callouts: o.callouts as string[] };
+  }
   if (issues.length) return { ok: false, issues };
-  return { ok: true, plan: { segments: segs, postCaption: raw.postCaption as string, hashtags: raw.hashtags as string[] } };
+  return { ok: true, plan: { segments: segs, postCaption: raw.postCaption as string, hashtags: raw.hashtags as string[], ...(overlay ? { overlay } : {}) } };
 }

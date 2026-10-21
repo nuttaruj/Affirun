@@ -23,17 +23,23 @@ export const product = (over: Partial<Product> = {}): Product => ({
   productUrl: null, affiliateLink: null, isAdult: false, collectedAt: NOW.toISOString(), ...over,
 });
 
-export function planJson(n: number, narration = "สวัสดีครับ") {
+/** Thai filler of 104 characters: inside the 10 s narration window (84..140) with room for a short head. */
+export const FILL = "กระบอกน้ำใบนี้ใช้งานง่ายมากเก็บความเย็นได้นานพกพาสะดวกใส่กระเป๋าได้สบายล้างทำความสะอาดง่ายเหมาะกับทุกวัน";
+
+export function planJson(n: number, narration = FILL) {
   return {
     segments: Array.from({ length: n }, (_, k) => ({ videoPrompt: `${k ? "Continue the same scene. " : "Vertical 9:16 scene. "}voiceover in Thai "${narration}"`, narration })),
     postCaption: "คำบรรยายโพสต์",
     hashtags: ["#รีวิว"],
+    overlay: { title: "กระบอกน้ำ", callouts: ["เก็บความเย็น", "พกพาง่าย"] },
   };
 }
 
 export interface FakeOpts {
   segments?: number;
   plan?: unknown;
+  /** The plan to answer planner call n (1-based); wins over `plan` when it returns something. */
+  planAt?: (n: number) => unknown;
   /** Map a POST /interactions call number (1-based) to a status to answer instead of success. */
   postStatus?: (n: number) => number | undefined;
   postBody?: string;
@@ -75,7 +81,7 @@ export function fakeGemini(o: FakeOpts = {}) {
       if (ps) return new Response(o.plannerBody ?? `{"error":{"code":${ps},"message":"This model is currently experiencing high demand... ${KEY}","status":"UNAVAILABLE"}}`, { status: ps, headers: o.plannerHeaders });
     }
     if (u.pathname.endsWith(":generateContent"))
-      return json({ candidates: [{ content: { parts: [{ text: JSON.stringify(o.plan ?? planJson(o.segments ?? 1)) }] } }], usageMetadata: { promptTokenCount: 1000, candidatesTokenCount: 500 } });
+      return json({ candidates: [{ content: { parts: [{ text: JSON.stringify(o.planAt?.(plannerCalls) ?? o.plan ?? planJson(o.segments ?? 1)) }] } }], usageMetadata: { promptTokenCount: 1000, candidatesTokenCount: 500 } });
     if (method === "POST" && u.pathname.endsWith("/interactions")) {
       posts++;
       const st = o.postStatus?.(posts);

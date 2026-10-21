@@ -1,0 +1,201 @@
+import { describe, expect, it } from "vitest";
+import { segmentedSystemPrompt, userText } from "../lib/plan/prompt";
+import { OVERLAY_CALLOUT_MAX, OVERLAY_TITLE_MAX, parseSegmentedPlan } from "../lib/plan/schema";
+import { ANIMAL_KINDS, DEFAULT_CLIP_DEFAULTS, GENDERS, AGES, SCENES, TEXT_STYLES, TONES, type Character, type ClipDefaults, type ResolvedStyle } from "../lib/style/catalog";
+import { characterText, handsText, resolveStyle, styleProblem } from "../lib/style/resolve";
+import { CLIP_DEFAULTS_FIELD, cleanClipDefaults, getClipDefaults, setClipDefaults } from "../lib/settings";
+
+const defaults = (over: Partial<ClipDefaults> = {}): ClipDefaults => ({ ...DEFAULT_CLIP_DEFAULTS, ...over });
+/** An rng that returns the given values in turn. */
+const seq = (...v: number[]) => {
+  let i = 0;
+  return () => v[i++ % v.length]!;
+};
+const never = () => {
+  throw new Error("rng must not be drawn");
+};
+
+describe("resolveStyle", () => {
+  it("the override wins over the defaults; unset categories use the defaults", () => {
+    const s = resolveStyle(defaults({ scene: "studio", tone: "soft", text: "neon" }), { tone: "hardsell" }, never);
+    expect(s).toMatchObject({ scene: "studio", tone: "hardsell", text: "neon" });
+  });
+
+  it("random draws from the injected rng (scene, tone, text order) and the result has no random", () => {
+    const d = defaults({ scene: "random", tone: "random", text: "random" });
+    const real = TEXT_STYLES.filter((t) => t.id !== "none");
+    expect(real).toHaveLength(6);
+    // 0 -> first, 0.999 -> last of each list
+    expect(resolveStyle(d, undefined, seq(0, 0.999, 0.5))).toMatchObject({ scene: SCENES[0]!.id, tone: TONES.at(-1)!.id, text: real[3]!.id });
+    const s = resolveStyle(d, undefined, seq(0.999, 0.999, 0.999));
+    expect(JSON.stringify(s)).not.toContain("random");
+    // random text never draws "none", whatever the rng gives
+    for (let i = 0; i < 100; i++) expect(resolveStyle(defaults({ text: "random" }), undefined, seq(i / 100)).text).not.toBe("none");
+    expect(resolveStyle(defaults({ text: "random" }), undefined, seq(0.999)).text).toBe("neon");
+    // an explicit "none" is still honored
+    expect(resolveStyle(defaults({ text: "random" }), { text: "none" }, never).text).toBe("none");
+    // an override can switch random on for one clip, or off
+    expect(resolveStyle(defaults(), { scene: "random" }, seq(0.3)).scene).toBe(SCENES[Math.floor(0.3 * SCENES.length)]!.id);
+    expect(resolveStyle(d, { scene: "lifestyle", tone: "fun", text: "none" }, never)).toMatchObject({ scene: "lifestyle", tone: "fun", text: "none" });
+  });
+
+  it("the character always comes from the defaults, and the result does not alias them", () => {
+    const character: Character = { type: "animal_3d", kind: "cat" };
+    const d = defaults({ character, banned: ["x"], pronunciations: [{ written: "a", spoken: "b" }] });
+    const s = resolveStyle(d, { scene: "studio" }, never);
+    expect(s.character).toEqual(character);
+    s.banned.push("y");
+    s.pronunciations[0]!.spoken = "changed";
+    expect(d.banned).toEqual(["x"]);
+    expect(d.pronunciations[0]!.spoken).toBe("b");
+  });
+});
+
+describe("characterText", () => {
+  it("is empty for none and the same words for the same choice, different for different choices", () => {
+    expect(characterText({ type: "none" })).toBe("");
+    const all: Character[] = [
+      ...GENDERS.flatMap((gender) => AGES.map((age) => ({ type: "thai_person", gender, age }) as Character)),
+      ...ANIMAL_KINDS.map((kind) => ({ type: "animal_3d", kind }) as Character),
+    ];
+    const texts = all.map(characterText);
+    expect(all.map((c) => characterText({ ...c }))).toEqual(texts);
+    expect(new Set(texts).size).toBe(all.length);
+    expect(texts.every((t) => t.length > 0)).toBe(true);
+  });
+});
+
+const params = { segments: 2, baseSeconds: 10, extendSeconds: 10, maxThaiCharsPerSecond: 14 };
+const style = (over: Partial<ResolvedStyle> = {}): ResolvedStyle => ({ scene: "pov", tone: "friendly", text: "minimal", character: { type: "none" }, banned: [], pronunciations: [], ...over });
+
+describe("segmentedSystemPrompt", () => {
+  it("without a style it keeps the old behavior: hands only, friendly", () => {
+    const p = segmentedSystemPrompt(params);
+    expect(p).toContain("Hands-only demo: no faces.");
+    expect(p).toContain("friendly and casual");
+    expect(p).not.toContain("Banned words");
+    expect(p).not.toContain("Pronunciation table");
+  });
+
+  it("each scene / character combination gets the right directive", () => {
+    const thai = characterText({ type: "thai_person", gender: "female", age: "30s" });
+    const cat = characterText({ type: "animal_3d", kind: "cat" });
+    const pov = segmentedSystemPrompt({ ...params, style: style({ scene: "pov", character: { type: "animal_3d", kind: "cat" } }) });
+    expect(pov).toContain(`Show only ${handsText({ type: "animal_3d", kind: "cat" })}`);
+    expect(pov).toContain("never show a face or hair");
+    expect(pov).not.toContain(cat);
+    const povPerson = segmentedSystemPrompt({ ...params, style: style({ scene: "pov", character: { type: "thai_person", gender: "female", age: "30s" } }) });
+    const hands = handsText({ type: "thai_person", gender: "female", age: "30s" });
+    expect(povPerson).toContain(`Show only ${hands}`);
+    expect(hands).not.toMatch(/hair|face/);
+    expect(povPerson).not.toContain(thai);
+    expect(segmentedSystemPrompt({ ...params, style: style({ scene: "review_demo" }) })).toContain("Never claim personal use or results; describe what is shown.");
+    const studio = segmentedSystemPrompt({ ...params, style: style({ scene: "studio", character: { type: "animal_3d", kind: "cat" } }) });
+    expect(studio).toContain("no people, no characters, no hands, no faces");
+    expect(studio).not.toContain(cat);
+    for (const scene of ["review_demo", "lifestyle"] as const) {
+      expect(segmentedSystemPrompt({ ...params, style: style({ scene }) })).toContain("Only hands are visible");
+      const withChar = segmentedSystemPrompt({ ...params, style: style({ scene, character: { type: "thai_person", gender: "male", age: "20s" } }) });
+      expect(withChar).toContain("is on camera");
+      expect(withChar).not.toContain("Only hands are visible");
+    }
+    expect(segmentedSystemPrompt({ ...params, style: style({ scene: "pov" }) })).not.toContain("is on camera");
+  });
+
+  it("carries the tone, banned words, pronunciation table, spoken-Thai rule, no-claims rule and overlay limits", () => {
+    const p = segmentedSystemPrompt({
+      ...params,
+      style: style({ tone: "hardsell", banned: ["ดีที่สุด", " "], pronunciations: [{ written: "2 in 1", spoken: "ทูอินวัน" }] }),
+    });
+    expect(p).toContain("hard-sell");
+    expect(p).toContain('["ดีที่สุด"]');
+    expect(p).toContain('"2 in 1" -> "ทูอินวัน"');
+    expect(p).toContain("no Latin letters at all");
+    expect(p).toContain("Never claim benefits");
+    expect(p).toContain(`at most ${OVERLAY_TITLE_MAX} characters`);
+    expect(p).toContain(`at most ${OVERLAY_CALLOUT_MAX} characters each`);
+    expect(p).toContain("exactly as in its `narration`");
+  });
+
+  it("tells the model to speak each line once, never re-speak earlier lines, and gives a narration floor", () => {
+    const p = segmentedSystemPrompt({ ...params, style: style() });
+    expect(p).toContain("spoken exactly once");
+    expect(p).toContain("ever repeated or spoken again");
+    expect(p).toContain("ambient sound or music and no more speech");
+    expect(p).toContain("not to re-speak any line from the earlier segments");
+    expect(p).toContain("at least 84 and 84 characters");
+    expect(p).not.toContain("keep speaking");
+    expect(segmentedSystemPrompt(params)).toContain("spoken exactly once");
+  });
+
+  it("the re-plan feedback goes in the user message, outside the data block", () => {
+    const u = userText({ title: "t", price: 1, details: "d" }, "these banned words appeared: [\"x\"].");
+    expect(u).toContain("Your previous answer was rejected: these banned words appeared");
+    expect(u.indexOf("PRODUCT_DATA>>>")).toBeLessThan(u.indexOf("rejected"));
+    expect(userText({ title: "t", price: 1, details: "d" })).not.toContain("rejected");
+  });
+});
+
+describe("overlay schema", () => {
+  const base = { segments: [{ videoPrompt: "a", narration: "b" }], postCaption: "c", hashtags: ["#d"] };
+  it("accepts a title and 2..4 short callouts, written text such as '2 in 1' included", () => {
+    expect(parseSegmentedPlan({ ...base, overlay: { title: "2 in 1", callouts: ["a", "b"] } })).toMatchObject({ ok: true, plan: { overlay: { title: "2 in 1" } } });
+    expect(parseSegmentedPlan({ ...base, overlay: { title: "ก".repeat(OVERLAY_TITLE_MAX), callouts: ["ก".repeat(OVERLAY_CALLOUT_MAX), "b", "c", "d"] } }).ok).toBe(true);
+  });
+  it("rejects a bad overlay", () => {
+    for (const overlay of [
+      { title: "", callouts: ["a", "b"] },
+      { title: "ก".repeat(OVERLAY_TITLE_MAX + 1), callouts: ["a", "b"] },
+      { title: "t", callouts: ["a"] },
+      { title: "t", callouts: ["a", "b", "c", "d", "e"] },
+      { title: "t", callouts: ["a", "ก".repeat(OVERLAY_CALLOUT_MAX + 1)] },
+      { title: "t", callouts: ["a", 1] },
+      "x",
+    ])
+      expect(parseSegmentedPlan({ ...base, overlay }).ok).toBe(false);
+  });
+});
+
+describe("clip defaults storage", () => {
+  const store = () => {
+    const data: Record<string, unknown> = {};
+    return { data, area: { get: async (k: string) => ({ [k]: data[k] }), set: async (o: Record<string, unknown>) => void Object.assign(data, o) } as unknown as Parameters<typeof getClipDefaults>[0] };
+  };
+
+  it("gives the spec defaults when nothing is saved", async () => {
+    expect(await getClipDefaults(store().area)).toEqual({ scene: "pov", tone: "friendly", text: "minimal", seconds: 10, character: { type: "none" }, banned: [], pronunciations: [] });
+  });
+
+  it("round-trips one JSON under one key", async () => {
+    const { data, area } = store();
+    const d = defaults({ scene: "random", tone: "soft", text: "neon", seconds: 30, character: { type: "thai_person", gender: "male", age: "40s+" }, banned: ["ดีที่สุด"], pronunciations: [{ written: "Xiaomi", spoken: "เสี่ยวหมี่" }] });
+    await setClipDefaults(d, area);
+    expect(Object.keys(data)).toEqual([CLIP_DEFAULTS_FIELD]);
+    expect(await getClipDefaults(area)).toEqual(d);
+  });
+
+  it("caps the lists at 50 entries and 40 characters", () => {
+    const many = Array.from({ length: 80 }, (_, i) => `w${i}`);
+    const c = cleanClipDefaults({ banned: [...many, "ก".repeat(60)], pronunciations: many.map((w) => ({ written: w, spoken: "ก" })) });
+    expect(c.banned).toHaveLength(50);
+    expect(c.pronunciations).toHaveLength(50);
+    expect(cleanClipDefaults({ banned: ["ก".repeat(60)] }).banned[0]).toBe("ก".repeat(40));
+    // half a pair would teach the wrong spelling: a pair with a side over 40 is dropped
+    expect(cleanClipDefaults({ pronunciations: [{ written: "ก".repeat(41), spoken: "x" }, { written: "a", spoken: "ข".repeat(41) }, { written: "a", spoken: "b" }] }).pronunciations).toEqual([{ written: "a", spoken: "b" }]);
+  });
+
+  it("styleProblem accepts a resolved style and names the first bad field in Thai", () => {
+    const ok = { scene: "pov", tone: "friendly", text: "none", character: { type: "none" }, banned: [], pronunciations: [] };
+    expect(styleProblem(ok)).toBeNull();
+    expect(styleProblem({ ...ok, scene: "random" })).toContain("ฉาก");
+    expect(styleProblem({ ...ok, tone: "x" })).toContain("โทน");
+    expect(styleProblem(null)).toContain("ฉาก");
+  });
+
+  it("cleans untrusted stored values field by field", () => {
+    expect(
+      cleanClipDefaults({ scene: "nope", tone: "fun", text: 3, seconds: 25, character: { type: "animal_3d", kind: "dragon" }, banned: ["a", 1, "  ", " b "], pronunciations: [{ written: "x", spoken: "" }, { written: " y ", spoken: " z " }, 5] }),
+    ).toEqual({ scene: "pov", tone: "fun", text: "minimal", seconds: 10, character: { type: "animal_3d", kind: "bear" }, banned: ["a", "b"], pronunciations: [{ written: "y", spoken: "z" }] });
+    expect(cleanClipDefaults("garbage")).toEqual(DEFAULT_CLIP_DEFAULTS);
+  });
+});

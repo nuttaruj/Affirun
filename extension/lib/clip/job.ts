@@ -1,5 +1,6 @@
 import type { Job } from "../db";
 import type { SegmentedPlan } from "../plan/schema";
+import type { ResolvedStyle } from "../style/catalog";
 
 export type JobState = "planning" | "generating" | "done" | "failed" | "needs_reconcile" | "download_failed";
 export type SegmentStatus = "pending" | "submitting" | "submitted" | "completed" | "failed";
@@ -23,6 +24,8 @@ export interface ClipJob extends Job {
   state: JobState;
   segments: ClipSegment[];
   plan?: SegmentedPlan;
+  /** The style this clip was planned with, no `random` left. Saved once at the start; a resume reuses it and never resolves again. Absent on jobs saved before styles. */
+  style?: ResolvedStyle;
   plannerCostUsd?: number;
   /** planner + completed segments, always an estimate. */
   costUsd: number;

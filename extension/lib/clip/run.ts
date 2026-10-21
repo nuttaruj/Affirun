@@ -8,7 +8,9 @@ import { createOpenRouterChat } from "../openrouter/chat";
 import { estimateOpenRouter } from "../openrouter/estimate";
 import { createOpenRouterClient } from "../openrouter/http";
 import { listVideoModels, selectableDurations } from "../openrouter/video";
-import { planFull } from "../plan/planner";
+import { PlanContentError, planFull } from "../plan/planner";
+import { LEGACY_STYLE, type ResolvedStyle } from "../style/catalog";
+import { styleProblem } from "../style/resolve";
 import { plannerFailureText, withPlannerRetry } from "../plan/retry";
 import { DEFAULT_MAX_THAI_CHARS_PER_SECOND } from "../plan/prompt";
 import type { ProductInput } from "../plan/schema";
@@ -49,9 +51,11 @@ export interface ClipOptions {
   seconds: number;
   /** Must be exactly true: the caller has shown the estimate and the user agreed to spend. */
   confirm: boolean;
+  /** Already resolved by the caller (resolveStyle); runClip never draws. Absent = the old behavior (pov / friendly / no on-screen text). */
+  style?: ResolvedStyle;
 }
 
-export type RefusalCode = "not_confirmed" | "bad_length" | "no_key" | "bad_model" | "busy" | "unfinished";
+export type RefusalCode = "not_confirmed" | "bad_length" | "no_key" | "bad_model" | "busy" | "unfinished" | "bad_style";
 export class ClipRefusedError extends Error {
   constructor(readonly code: RefusalCode, message: string) {
     super(message);
@@ -320,7 +324,7 @@ interface NewJob {
 }
 
 /** Saves a "planning" job, plans (transient errors retried; nothing is spent on video yet if that fails), then advances it. */
-async function startJob(c: Ctx, product: Product, images: InlineImage[], n: NewJob, chat: GeminiChat, maxThaiCharsPerSecond?: number): Promise<ClipResult> {
+async function startJob(c: Ctx, product: Product, images: InlineImage[], n: NewJob, chat: GeminiChat, style: ResolvedStyle, maxThaiCharsPerSecond?: number): Promise<ClipResult> {
   const job: ClipJob = {
     id: c.deps.newId?.() ?? crypto.randomUUID(),
     productId: product.id,
@@ -333,25 +337,40 @@ async function startJob(c: Ctx, product: Product, images: InlineImage[], n: NewJ
     segments: Array.from({ length: n.segments }, () => ({ status: "pending" as const })),
     costUsd: 0,
     costEstimated: true,
+    style,
     ...(n.provider ? { provider: n.provider, model: n.model } : {}),
   };
   await save(c, job, "planning");
   const providerName = n.provider === "openrouter" ? "OpenRouter" : "Gemini";
   try {
-    // The one call that may be retried: it runs before any video POST and a failed planner call is not billed.
-    const { plan, costUsd } = await withPlannerRetry(
-      () => planFull(chat, toProductInput(product), images, { segments: n.segments, ...(maxThaiCharsPerSecond ? { maxThaiCharsPerSecond } : {}) }),
-      {
-        sleep: c.sleep,
-        onRetry: (attempt, max) =>
-          c.deps.onProgress?.({ jobId: job.id, state: "planning", segmentsDone: 0, segmentsTotal: job.segments.length, notice: `${providerName} ไม่ว่างชั่วคราว กำลังลองใหม่ (${attempt}/${max})…` }),
-      },
-    );
-    job.plan = plan;
-    job.plannerCostUsd = costUsd ?? PLANNER_USD_ESTIMATE;
+    // The calls that may be retried: they run before any video POST and a failed planner call is not billed.
+    const planOnce = (feedback?: string) =>
+      withPlannerRetry(
+        () => planFull(chat, toProductInput(product), images, { segments: n.segments, style, ...(feedback ? { feedback } : {}), ...(maxThaiCharsPerSecond ? { maxThaiCharsPerSecond } : {}) }),
+        {
+          sleep: c.sleep,
+          onRetry: (attempt, max) =>
+            c.deps.onProgress?.({ jobId: job.id, state: "planning", segmentsDone: 0, segmentsTotal: job.segments.length, notice: `${providerName} ไม่ว่างชั่วคราว กำลังลองใหม่ (${attempt}/${max})…` }),
+        },
+      );
+    let planned;
+    try {
+      planned = await planOnce();
+    } catch (e) {
+      // Banned word / Latin letters / pronunciation table / narration length / character text: one re-plan only (apart from the transient retry above); a second failure ends the job before any video POST.
+      if (!(e instanceof PlanContentError)) throw e;
+      // The rejected call was billed too.
+      job.plannerCostUsd = e.costUsd ?? PLANNER_USD_ESTIMATE;
+      planned = await planOnce(e.feedback);
+      planned.costUsd = (planned.costUsd ?? PLANNER_USD_ESTIMATE) + job.plannerCostUsd;
+    }
+    job.plan = planned.plan;
+    job.plannerCostUsd = planned.costUsd ?? PLANNER_USD_ESTIMATE;
   } catch (e) {
+    // A second content rejection: both planner calls were billed.
+    if (e instanceof PlanContentError) job.plannerCostUsd = (job.plannerCostUsd ?? 0) + (e.costUsd ?? PLANNER_USD_ESTIMATE);
     job.state = "failed";
-    job.reason = c.ad.redact(plannerFailureText(e, providerName) ?? errMsg(e));
+    job.reason = c.ad.redact(e instanceof PlanContentError ? e.reason : (plannerFailureText(e, providerName) ?? errMsg(e)));
     await save(c, job, job.reason);
     return result(job);
   }
@@ -365,7 +384,7 @@ async function runGemini(product: Product, opts: ClipOptions, deps: ClipDeps): P
   const images = await fetchProductImages(product.images, deps.fetchImpl);
   const client = geminiClient(deps);
   const c = makeCtx(deps, geminiAdapter(client), async () => images);
-  return startJob(c, product, images, { seconds: est.seconds, requestedSeconds: est.requestedSeconds, segments: est.segments }, createGeminiChat(client));
+  return startJob(c, product, images, { seconds: est.seconds, requestedSeconds: est.requestedSeconds, segments: est.segments }, createGeminiChat(client), opts.style ?? LEGACY_STYLE);
 }
 
 async function runOpenRouter(product: Product, opts: ClipOptions, deps: ClipDeps): Promise<ClipResult> {
@@ -382,7 +401,7 @@ async function runOpenRouter(product: Product, opts: ClipOptions, deps: ClipDeps
   const images = await fetchProductImages(product.images, deps.fetchImpl);
   const c = makeCtx(deps, openRouterAdapter(client), async () => images);
   // The planner's narration budget scales with the real length (planFull assumes a 10 s base).
-  return startJob(c, product, images, { seconds: est.seconds, requestedSeconds: est.requestedSeconds, segments: 1, provider: "openrouter", model }, createOpenRouterChat(client), (DEFAULT_MAX_THAI_CHARS_PER_SECOND * est.seconds) / 10);
+  return startJob(c, product, images, { seconds: est.seconds, requestedSeconds: est.requestedSeconds, segments: 1, provider: "openrouter", model }, createOpenRouterChat(client), opts.style ?? LEGACY_STYLE, (DEFAULT_MAX_THAI_CHARS_PER_SECOND * est.seconds) / 10);
 }
 
 /**
@@ -392,6 +411,9 @@ async function runOpenRouter(product: Product, opts: ClipOptions, deps: ClipDeps
  */
 export async function runClip(product: Product, opts: ClipOptions, deps: ClipDeps): Promise<ClipResult> {
   if (opts.confirm !== true) throw new ClipRefusedError("not_confirmed", "clip not confirmed: show the estimate and ask the user first");
+  // A style with an unknown id or an unresolved "random" is a caller bug: refuse before any lock, read or request.
+  const bad = opts.style === undefined ? null : styleProblem(opts.style);
+  if (bad) throw new ClipRefusedError("bad_style", `สไตล์ใช้ไม่ได้: ${bad}`);
   const run = async () => {
     // Inside the item lock: any window's unfinished job for this item (paused, interrupted, awaiting download or reconcile) blocks a new paid job.
     const open = (await listJobs(deps.db)).find((j) => isClipJob(j) && j.itemId === product.itemId && !j.dismissed && ["planning", "generating", "download_failed", "needs_reconcile"].includes(j.state));
