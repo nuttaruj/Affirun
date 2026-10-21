@@ -4,7 +4,7 @@ import type { ClipJob, ClipProgress } from "../../lib/clip/job";
 import { ClipRefusedError, resumeJobs, runClip } from "../../lib/clip/run";
 import { parseRetryAfter } from "../../lib/http/core";
 import { getJob, getVideo, putJob, upsertProducts } from "../../lib/db";
-import { KEY, MP4, planJson, product, setup } from "./fake";
+import { KEY, MP4, PNG, planJson, product, setup } from "./fake";
 
 describe("estimate", () => {
   it("returns the real length and an estimated USD, sending nothing", () => {
@@ -34,10 +34,23 @@ describe("runClip", () => {
 
     const posts = fake.posts();
     expect(posts.map((c) => new URL(c.url).pathname.replace("/v1beta", ""))).toEqual(["/models/gemini-3.8-flash:generateContent", "/interactions", "/interactions"]);
-    expect((posts[1]!.body as any).generation_config.video_config.task).toBe("image_to_video");
-    expect((posts[2]!.body as any).generation_config.video_config.task).toBe("extend");
-    expect((posts[2]!.body as any).previous_interaction_id).toBe("int-1");
-    expect((posts[1]!.body as any).response_format).toMatchObject({ aspect_ratio: "9:16", resolution: "720p" });
+    // Exact bodies. Segment 0 carries the video task; an extend must not (the API answers 400 when both are set).
+    expect(posts[1]!.body).toEqual({
+      model: "gemini-omni-1.1-flash",
+      input: [{ type: "image", data: btoa(String.fromCharCode(...PNG)), mime_type: "image/png" }, { type: "text", text: planJson(2).segments[0]!.videoPrompt }],
+      response_format: { type: "video", aspect_ratio: "9:16", resolution: "720p" },
+      generation_config: { video_config: { task: "image_to_video" } },
+      background: true,
+      store: true,
+    });
+    expect(posts[2]!.body).toEqual({
+      model: "gemini-omni-1.1-flash",
+      previous_interaction_id: "int-1",
+      input: [{ type: "text", text: planJson(2).segments[1]!.videoPrompt }],
+      response_format: { type: "video", aspect_ratio: "9:16", resolution: "720p" },
+      background: true,
+      store: true,
+    });
 
     for (const c of fake.calls.filter((c) => new URL(c.url).hostname.endsWith("googleapis.com"))) {
       expect(c.headers["x-goog-api-key"]).toBe(KEY);
@@ -144,7 +157,7 @@ describe("runClip", () => {
     const r = await runClip(product(), { seconds: 10, confirm: true }, deps);
     expect(r.state).toBe("failed");
     expect(fake.interactionPosts()).toHaveLength(1);
-    expect(r.reason).toContain("[redacted]");
+    expect(r.reason).toBe("ช่วงที่ 1: Gemini ปฏิเสธคำขอ (HTTP 400)");
     expect(JSON.stringify(await getJob(db, "job-1"))).not.toContain(KEY);
   });
 

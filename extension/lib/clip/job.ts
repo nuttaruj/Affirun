@@ -10,6 +10,8 @@ export interface ClipSegment {
   status: SegmentStatus;
   /** Estimated USD of this segment once completed. */
   costUsd?: number;
+  /** When the segment was seen completed; the date a salvaged clip carries. */
+  finishedAt?: string;
 }
 
 /** Stored in the `jobs` store. It never holds the API key. */
@@ -36,6 +38,8 @@ export interface ClipJob extends Job {
   dismissed?: boolean;
   /** Set once the clip was saved to the Downloads folder by itself; a resume or reopen never downloads again. */
   downloadedAt?: string;
+  /** Free GET attempts made by recoverJobs; it stops after 3. */
+  recoverTries?: number;
 }
 
 export interface ClipProgress {

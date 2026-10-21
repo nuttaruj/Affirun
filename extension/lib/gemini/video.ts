@@ -114,12 +114,15 @@ export function createGeminiVideo(client: GeminiClient): GeminiVideo {
         store: true,
       }),
 
+    // Documented multi-turn shape (ai.google.dev/gemini-api/docs/omni, "Video extension"; blog.google Aug 27 2026): previous_interaction_id + a text
+    // input. No video_config task: the live API answers 400 "previous_interaction_id is not allowed when video task is set". The format repeats the
+    // first clip's, as the backend does (backend/test/gemini/gemini.test.ts "repeats the first clip's format"). ASSUMPTION: the docs show no place for
+    // aspect_ratio on a chained call; it sits in response_format next to resolution, as in segment 0. A wrong field is a free 400 that salvage absorbs.
     extend: (prevId, prompt) =>
       send({
         model: OMNI_MODEL,
         previous_interaction_id: prevId,
         input: [{ type: "text", text: prompt }],
-        generation_config: { video_config: { task: "extend" } },
         response_format: format,
         background: true,
         store: true,

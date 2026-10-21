@@ -1,6 +1,7 @@
 import { getJob, listJobs, listProducts, putJob, putVideo } from "../db";
 import { createGeminiChat, type GeminiChat, type InlineImage } from "../gemini/chat";
 import { createGeminiClient } from "../gemini/http";
+import { SEGMENT_SECONDS } from "../gemini/video";
 import { HttpError, errMsg, isRateLimit, isRejection } from "../http/core";
 import { fetchProductImages } from "../images";
 import { createOpenRouterChat } from "../openrouter/chat";
@@ -19,6 +20,7 @@ import { RESUME_LOCK, itemLock, tryLock } from "./locks";
 
 /** Tries per send when the provider answers 429 (nothing was created); not retried further in this run. */
 export const MAX_RATE_LIMIT_TRIES = 3;
+export const MAX_RECOVER_TRIES = 3;
 export const STORAGE_FAILED_REASON = "บันทึกวิดีโอไม่สำเร็จ (พื้นที่เต็ม?)";
 export const KEY_REJECTED_REASON = "key ไม่ถูกต้อง หมดสิทธิ์ หรือบัญชีไม่มีเครดิต — ตรวจแล้วกดทำต่อ";
 
@@ -112,8 +114,57 @@ function result(job: ClipJob, blob?: Blob): ClipResult {
   };
 }
 
-/** Sends segment k; true = id saved. false = the job was settled or paused (recorded, nothing lost). */
-async function sendSegment(c: Ctx, job: ClipJob, k: number): Promise<boolean> {
+/** Thai text for a 4xx: the status code, never the provider's raw body. */
+const rejectedText = (provider: string, k: number, e: unknown) => `ช่วงที่ ${k + 1}: ${provider} ปฏิเสธคำขอ (HTTP ${e instanceof HttpError ? e.status : "4xx"})`;
+
+/** Completed segments from the start, each with a saved id: the part of a job that was paid for and can be fetched. */
+function completedPrefix(job: ClipJob): number {
+  let n = 0;
+  while (n < job.segments.length && job.segments[n]!.status === "completed" && job.segments[n]!.interactionId) n++;
+  return n;
+}
+
+/**
+ * Keeps the paid work of the first `n` segments: fetches that segment's clip (GET only), saves it, and settles the job as done with the shorter length.
+ * Null (job left as it was) when the clip cannot be fetched or stored; a later recoverJobs tries again.
+ */
+async function salvage(c: Ctx, job: ClipJob, n: number): Promise<Blob | null> {
+  const prev = { state: job.state, reason: job.reason, seconds: job.seconds, videoId: job.videoId };
+  let blob: Blob;
+  try {
+    blob = await c.ad.fetchVideo(job.segments[n - 1]!.interactionId!);
+    // The clip's own finish time (never "now"): the cooldown reads this date.
+    await putVideo(c.deps.db, { id: job.id, jobId: job.id, blob, createdAt: job.segments[n - 1]!.finishedAt ?? job.createdAt });
+  } catch {
+    return null;
+  }
+  const secs = n * SEGMENT_SECONDS;
+  job.videoId = job.id;
+  job.state = "done";
+  job.seconds = secs;
+  job.reason = `${causeText(prev.reason)} · ได้คลิป ${secs} วินาที ${n === 1 ? "จากช่วงแรก" : `จาก ${n} ช่วงแรก`}`;
+  try {
+    await save(c, job, "done");
+  } catch {
+    // Not persisted: undo, so a later attempt starts from the saved failed job and the clip is not offered twice.
+    Object.assign(job, prev);
+    if (prev.videoId === undefined) delete job.videoId;
+    if (prev.reason === undefined) delete job.reason;
+    return null;
+  }
+  return blob;
+}
+
+/** The original failure in Thai without a raw provider body (a job saved before the 4xx text was shortened may hold JSON). */
+function causeText(reason: string | undefined): string {
+  if (!reason) return "ต่อความยาวไม่สำเร็จ";
+  if (!reason.includes("{")) return reason;
+  const m = /HTTP (\d{3})/.exec(reason);
+  return `ต่อความยาวไม่สำเร็จ${m ? ` (HTTP ${m[1]})` : ""}`;
+}
+
+/** Sends segment k; true = id saved. false = the job was settled or paused (recorded, nothing lost). `{rejected}` = the provider answered 4xx (job saved as failed). */
+async function sendSegment(c: Ctx, job: ClipJob, k: number): Promise<boolean | { rejected: number }> {
   const seg = job.segments[k]!;
   const pre = await c.ad.preflight?.(job);
   if (pre) {
@@ -160,12 +211,13 @@ async function sendSegment(c: Ctx, job: ClipJob, k: number): Promise<boolean> {
       if (isRejection(e)) {
         seg.status = "failed";
         job.state = "failed";
-        job.reason = c.ad.redact(`segment ${k}: ${errMsg(e)}`);
-      } else {
-        // 5xx / network / timeout / an answer without an id: the provider may have accepted it. Never resend on a guess.
-        job.state = "needs_reconcile";
-        job.reason = c.ad.redact(`segment ${k} send may have reached ${c.ad.name}: ${errMsg(e)}`);
+        job.reason = c.ad.redact(rejectedText(c.ad.name, k, e));
+        await save(c, job, job.reason);
+        return { rejected: (e as HttpError).status };
       }
+      // 5xx / network / timeout / an answer without an id: the provider may have accepted it. Never resend on a guess.
+      job.state = "needs_reconcile";
+      job.reason = c.ad.redact(`segment ${k} send may have reached ${c.ad.name}: ${errMsg(e)}`);
       await save(c, job, job.reason);
       return false;
     }
@@ -196,7 +248,15 @@ async function advance(c: Ctx, job: ClipJob): Promise<ClipResult> {
         await save(c, job, job.reason);
         return result(job);
       }
-      if (!(await sendSegment(c, job, k))) return result(job);
+      const sent = await sendSegment(c, job, k);
+      if (sent !== true) {
+        // A later segment the provider refused (4xx): the earlier ones are paid for, so keep them as a shorter clip.
+        if (typeof sent === "object" && k > 0) {
+          const blob = await salvage(c, job, k);
+          if (blob) return result(job, blob);
+        }
+        return result(job);
+      }
     }
     const id = seg.interactionId!;
     try {
@@ -210,6 +270,7 @@ async function advance(c: Ctx, job: ClipJob): Promise<ClipResult> {
       }
       seg.status = "completed";
       seg.costUsd = st.costUsd ?? 0;
+      seg.finishedAt = (c.deps.now?.() ?? new Date()).toISOString();
       await softSave(c, job, `segment ${k} completed`);
     } catch (e) {
       job.reason = c.ad.redact(`segment ${k} (${id}): ${errMsg(e)}`);
@@ -220,6 +281,7 @@ async function advance(c: Ctx, job: ClipJob): Promise<ClipResult> {
         // Any other 4xx will not heal; anything else may still be running, so the ids stay and a rerun polls.
         seg.status = "failed";
         job.state = "failed";
+        job.reason = c.ad.redact(rejectedText(c.ad.name, k, e));
       }
       await softSave(c, job, job.reason);
       return result(job);
@@ -363,7 +425,8 @@ export async function resumeJobs(deps: ClipDeps): Promise<ClipResult[]> {
       }
       const one = await tryLock(itemLock(j.itemId), async (): Promise<ClipResult | null> => {
         // Read inside the lock: another window may have settled it since the list was taken.
-        const fresh = (await getJob(deps.db, j.id)) as ClipJob;
+        const fresh = (await getJob(deps.db, j.id)) as ClipJob | undefined;
+        if (!fresh) return null;
         const images = async () => {
           const p = (await listProducts(deps.db)).find((x) => x.id === fresh.productId);
           if (!p) throw new Error(`product ${fresh.productId} not found`);
@@ -380,6 +443,52 @@ export async function resumeJobs(deps: ClipDeps): Promise<ClipResult[]> {
       });
       if (!one.ran) out.push(untouched(j, "กำลังทำงานอยู่ในหน้าต่างอื่น"));
       else if (one.value) out.push(one.value);
+    }
+    return out;
+  });
+  return all.ran ? all.value : [];
+}
+
+/**
+ * Free recovery for a failed Gemini job whose first segments finished: fetches the last finished segment's clip with GET only
+ * (never a POST), saves it and settles the job as done with the shorter length. Covers jobs that failed before salvage existed.
+ * Only the latest non-dismissed job of each product is considered. A job whose key is missing, or whose clip cannot be fetched, is left failed;
+ * each attempt is counted in `recoverTries` and after MAX_RECOVER_TRIES the job stops being tried.
+ */
+export async function recoverJobs(deps: ClipDeps): Promise<ClipResult[]> {
+  if (!deps.apiKey) return [];
+  const all = await tryLock(RESUME_LOCK, async () => {
+    const out: ClipResult[] = [];
+    const latest = new Map<string, ClipJob>();
+    for (const j of await listJobs(deps.db)) {
+      if (!isClipJob(j) || j.dismissed) continue;
+      const cur = latest.get(j.productId);
+      if (!cur || j.createdAt.localeCompare(cur.createdAt) > 0) latest.set(j.productId, j);
+    }
+    for (const j of latest.values()) {
+      if (j.state !== "failed" || j.videoId || j.provider === "openrouter" || completedPrefix(j) === 0 || (j.recoverTries ?? 0) >= MAX_RECOVER_TRIES) continue;
+      const one = await tryLock(itemLock(j.itemId), async (): Promise<ClipResult | null> => {
+        const fresh = (await getJob(deps.db, j.id)) as ClipJob | undefined;
+        if (!fresh || !isClipJob(fresh)) return null;
+        const n = completedPrefix(fresh);
+        if (fresh.state !== "failed" || fresh.dismissed || fresh.videoId || n === 0 || (fresh.recoverTries ?? 0) >= MAX_RECOVER_TRIES) return null;
+        const c = makeCtx(deps, geminiAdapter(geminiClient(deps)), async () => []);
+        // Count the attempt before the GET, so a crash or a failing fetch cannot loop for ever.
+        fresh.recoverTries = (fresh.recoverTries ?? 0) + 1;
+        try {
+          await save(c, fresh);
+        } catch {
+          return null;
+        }
+        const blob = await salvage(c, fresh, n);
+        if (blob) return result(fresh, blob);
+        if (fresh.recoverTries >= MAX_RECOVER_TRIES) {
+          fresh.reason = "ดึงคลิปไม่สำเร็จ";
+          await softSave(c, fresh, fresh.reason);
+        }
+        return null;
+      });
+      if (one.ran && one.value) out.push(one.value);
     }
     return out;
   });

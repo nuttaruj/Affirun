@@ -103,7 +103,7 @@ describe("runClip with OpenRouter", () => {
     const r = await runClip(product(), { seconds: 8, confirm: true }, deps);
     expect(r.state).toBe("failed");
     expect(fake.videoPosts()).toHaveLength(1);
-    expect(r.reason).toContain("[redacted]");
+    expect(r.reason).toBe("ช่วงที่ 1: OpenRouter ปฏิเสธคำขอ (HTTP 400)");
     expect(JSON.stringify(await getJob(db, "job-1"))).not.toContain(OR_KEY);
   });
 

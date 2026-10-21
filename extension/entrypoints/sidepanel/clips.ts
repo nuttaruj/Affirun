@@ -1,7 +1,7 @@
 import { getJob, getVideo, listJobs, markClipped, putJob } from "../../lib/db";
 import { estimate, type Estimate } from "../../lib/clip/cost";
 import { isClipJob, type ClipJob, type JobState, type ClipProgress, type ClipResult } from "../../lib/clip/job";
-import { ClipRefusedError, resumeJobs as engineResume, runClip as engineRun, type ClipDeps } from "../../lib/clip/run";
+import { ClipRefusedError, recoverJobs as engineRecover, resumeJobs as engineResume, runClip as engineRun, type ClipDeps } from "../../lib/clip/run";
 import type { Product } from "../../lib/research/shopee";
 
 export const CLIP_LENGTHS = [10, 20, 30, 40] as const;
@@ -33,6 +33,7 @@ export interface ClipEnv {
   getOpenRouter?: () => Promise<{ provider: "gemini" | "openrouter"; key: string; model: string }>;
   runClip?: typeof engineRun;
   resumeJobs?: typeof engineResume;
+  recoverJobs?: typeof engineRecover;
   fetchImpl?: typeof fetch;
   /** Extra engine deps (sleep, intervals, clock); tests only. */
   engine?: Partial<ClipDeps>;
@@ -69,6 +70,7 @@ const STATE_TEXT: Record<string, string> = {
 export function createClipController(env: ClipEnv) {
   const runClip = env.runClip ?? engineRun;
   const resumeJobs = env.resumeJobs ?? engineResume;
+  const recoverJobs = env.recoverJobs ?? engineRecover;
   const mkUrl = env.createObjectURL ?? ((b: Blob) => URL.createObjectURL(b));
   const rmUrl = env.revokeObjectURL ?? ((u: string) => URL.revokeObjectURL(u));
   const views = new Map<string, ClipView>();
@@ -118,7 +120,7 @@ export function createClipController(env: ClipEnv) {
       } catch {
         // The clip exists; a missing product row only means no cooldown mark.
       }
-      set({ productId, itemId, jobId: r.jobId, phase: "done", message: STATE_TEXT.done!, seconds: r.seconds, costUsd: r.costUsd, blobUrl: mkUrl(r.blob), caption: r.caption, hashtags: r.hashtags });
+      set({ productId, itemId, jobId: r.jobId, phase: "done", message: STATE_TEXT.done!, seconds: r.seconds, costUsd: r.costUsd, blobUrl: mkUrl(r.blob), caption: r.caption, hashtags: r.hashtags, ...(r.reason ? { reason: r.reason } : {}) });
       await autoDownload(productId, itemId, r.jobId);
       return;
     }
@@ -212,7 +214,7 @@ export function createClipController(env: ClipEnv) {
           else if (j.state === "failed") await settle(j.productId, j.itemId, { jobId: j.id, state: "failed", seconds: j.seconds, costUsd: j.costUsd, costEstimated: true, reason: j.reason });
           else if (j.state === "done") {
             const vid = await getVideo(env.db, j.id);
-            if (vid && !disposed) set({ ...base, phase: "done", message: STATE_TEXT.done!, blobUrl: mkUrl(vid.blob), caption: j.plan?.postCaption, hashtags: j.plan?.hashtags });
+            if (vid && !disposed) set({ ...base, phase: "done", message: STATE_TEXT.done!, blobUrl: mkUrl(vid.blob), caption: j.plan?.postCaption, hashtags: j.plan?.hashtags, ...(j.reason ? { reason: j.reason } : {}) });
           }
         }
         const results = await resumeJobs(await deps({ onProgress: (p) => {
@@ -222,6 +224,18 @@ export function createClipController(env: ClipEnv) {
         for (const r of results) {
           const j = jobs.get(r.jobId);
           if (j) await settle(j.productId, j.itemId, r);
+        }
+        // Free (GET only): a failed job whose first segments finished gives back its shorter clip, so paid work is never stranded.
+        try {
+          const latest = new Map<string, string>();
+          for (const j of [...jobs.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt))) latest.set(j.productId, j.id);
+          for (const r of await recoverJobs(await deps())) {
+            const j = jobs.get(r.jobId);
+            costs.set(r.jobId, r.costUsd);
+            if (j && latest.get(j.productId) === j.id) await settle(j.productId, j.itemId, r);
+          }
+        } catch {
+          // Nothing is lost: the job stays failed and the next panel start tries again.
         }
         // A job resumeJobs did not report on must not stay "resuming" for ever.
         for (const v of views.values()) {

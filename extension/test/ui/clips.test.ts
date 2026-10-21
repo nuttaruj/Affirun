@@ -306,6 +306,25 @@ describe("result actions (real engine, fake Gemini)", () => {
     expect(c.isBusy("shopee:1")).toBe(true);
   });
 
+  it("panel open recovers a failed job's finished first segment with GET only, then downloads it once", async () => {
+    const { env, db, fake } = await mkEnv();
+    await upsertProducts(db, [product()]);
+    await putJob(db, clipJob({ state: "failed", status: "failed", reason: "segment 1: HTTP 400", costUsd: 1.02, segments: [{ status: "completed", interactionId: "int-1", costUsd: 1 }, { status: "failed" }] }));
+    const c = createClipController(env);
+    await c.mount();
+    expect(fake.posts()).toHaveLength(0);
+    expect(fake.calls.filter((x) => x.method === "GET").length).toBe(1);
+    expect(c.views.get("shopee:1")).toMatchObject({ phase: "done", seconds: 10, reason: "segment 1: HTTP 400 · ได้คลิป 10 วินาที จากช่วงแรก" });
+    expect(env.download).toHaveBeenCalledTimes(1);
+    // a second panel start finds a done clip: no GET, no second download
+    const getsBefore = fake.calls.length;
+    await createClipController(env).mount();
+    expect(env.download).toHaveBeenCalledTimes(1);
+    expect(fake.calls.length).toBe(getsBefore);
+    expect(((await getJob(db, "job-1")) as ClipJob).downloadedAt).toBeTruthy();
+    expect((await getVideo(db, "job-1"))?.blob.size).toBe(MP4.length);
+  });
+
   it("a missing provider key on resume shows the key message", async () => {
     const { env, db } = await mkEnv({ getKey: async () => "" });
     await putJob(db, clipJob());
