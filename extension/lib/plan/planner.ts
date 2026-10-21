@@ -1,7 +1,7 @@
 import type { GeminiChat, InlineImage } from "../gemini/chat";
 import { LEGACY_STYLE, type ResolvedStyle } from "../style/catalog";
 import { sceneCharacterText } from "../style/resolve";
-import { DEFAULT_MAX_THAI_CHARS_PER_SECOND, bannedOf, segmentBudget, segmentFloor, segmentedSystemPrompt, tableOf, tableText, userText } from "./prompt";
+import { DEFAULT_MAX_THAI_CHARS_PER_SECOND, bannedOf, segmentBudget, segmentFloor, segmentTarget, segmentedSystemPrompt, tableOf, tableText, userText } from "./prompt";
 import { graphemeLen, len, parseSegmentedPlan, splitGraphemes, segmentedPlanJsonSchema, type ProductInput, type SegmentedPlan } from "./schema";
 
 export class PlanError extends Error {
@@ -116,9 +116,9 @@ function contentProblems(plan: SegmentedPlan, product: ProductInput, style: Reso
   const written = unspoken(narration, table);
   if (written.length) add("pronunciation", `narration used the written form ${JSON.stringify(written)} instead of the spoken form from the pronunciation table.`);
   const ranges = plan.segments.map((_, k) => `segment ${k}: ${segmentFloor(k, sp)}-${segmentBudget(k, sp)} characters`).join("; ");
-  const short = plan.segments.flatMap((s, k) => (len(s.narration) < segmentFloor(k, sp) ? [`segment ${k} has ${len(s.narration)}`] : []));
-  if (short.length) add("short", `narration is too short to fill its time (${short.join("; ")}). Allowed range: ${ranges}. Never repeat a sentence to fill time.`);
-  const long = plan.segments.flatMap((s, k) => (len(s.narration) > segmentBudget(k, sp) ? [`segment ${k} has ${len(s.narration)}`] : []));
+  const short = plan.segments.flatMap((s, k) => (len(s.narration) < segmentFloor(k, sp) ? [`segment ${k}: ${len(s.narration)}/${segmentFloor(k, sp)} characters, write at least ${segmentFloor(k, sp)} (aim for about ${segmentTarget(k, sp)})`] : []));
+  if (short.length) add("short", `narration is too short to fill its time (${short.join("; ")}). Allowed range: ${ranges}. Add new content about the product to the short segment; never repeat a sentence to fill time.`);
+  const long = plan.segments.flatMap((s, k) => (len(s.narration) > segmentBudget(k, sp) ? [`segment ${k}: ${len(s.narration)}/${segmentBudget(k, sp)} characters, write at most ${segmentBudget(k, sp)}`] : []));
   if (long.length) add("long", `narration is too long for its time (${long.join("; ")}). Allowed range: ${ranges}.`);
   // The video model speaks what it is shown in quotes, so a line that also sits in another segment (as narration or inside that segment's prompt) is spoken twice.
   const again: string[] = [];

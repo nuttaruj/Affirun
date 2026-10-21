@@ -26,10 +26,17 @@ export const bannedOf = (s: ResolvedStyle) => s.banned.map((w) => w.trim()).filt
 export const tableOf = (s: ResolvedStyle) => s.pronunciations.map((x) => ({ written: x.written.trim(), spoken: x.spoken.trim() })).filter((x) => x.written && x.spoken);
 export const tableText = (table: { written: string; spoken: string }[]) => table.map((x) => `${JSON.stringify(x.written)} -> ${JSON.stringify(x.spoken)}`).join("; ");
 
-/** A line shorter than this leaves silence the video model tends to fill by repeating a line. */
+/**
+ * A line shorter than this leaves silence the video model tends to fill by repeating a line.
+ * 60% for 1-2 segments (10 s and 20 s clips never failed it; there it is the only guard against a line repeating inside a segment).
+ * 50% from 3 segments: the floor is checked on every segment and the model cannot count Thai characters exactly, so each extra segment multiplies the chance of a miss (a 30 s clip failed twice at 60%).
+ */
 export const NARRATION_FLOOR_RATIO = 0.6;
-export const segmentFloor = (k: number, p: Pick<SegmentedPromptParams, "baseSeconds" | "extendSeconds" | "maxThaiCharsPerSecond">) =>
-  Math.ceil(segmentBudget(k, p) * NARRATION_FLOOR_RATIO);
+export const NARRATION_FLOOR_RATIO_LONG = 0.5;
+export const segmentFloor = (k: number, p: Pick<SegmentedPromptParams, "segments" | "baseSeconds" | "extendSeconds" | "maxThaiCharsPerSecond">) =>
+  Math.ceil(segmentBudget(k, p) * (p.segments >= 3 ? NARRATION_FLOOR_RATIO_LONG : NARRATION_FLOOR_RATIO));
+/** The length the prompt asks for: the middle of the allowed range, so a miss in either direction still passes. */
+export const segmentTarget = (k: number, p: Parameters<typeof segmentFloor>[1]) => Math.round((segmentFloor(k, p) + segmentBudget(k, p)) / 2);
 
 /** Segment 0 is the opening clip, each later segment extends the previous one. */
 export function segmentedSystemPrompt(p: SegmentedPromptParams): string {
@@ -53,7 +60,7 @@ export function segmentedSystemPrompt(p: SegmentedPromptParams): string {
     ...(who ? [`The same character appears in every clip, described exactly as: ${who}. Keep this character the same in every clip.`] : []),
     `Tone of the spoken lines: ${tone}.`,
     "Keep the product model, color, shape and logo exactly as in the image.",
-    `Each segment's \`narration\` is natural spoken Thai, at most ${segmentBudget(0, p)} characters for segment 0 and at most ${segmentBudget(1, p)} for the others (about ${p.maxThaiCharsPerSecond} characters per second), and at least ${segmentFloor(0, p)} and ${segmentFloor(1, p)} characters respectively so the line fills its time. The lines together read as one continuous script.`,
+    `Each segment's \`narration\` is natural spoken Thai, at most ${segmentBudget(0, p)} characters for segment 0 and at most ${segmentBudget(1, p)} for the others (about ${p.maxThaiCharsPerSecond} characters per second), and at least ${segmentFloor(0, p)} and ${segmentFloor(1, p)} characters respectively so the line fills its time. Aim for about ${segmentTarget(0, p)} characters for segment 0 and ${segmentTarget(1, p)} for each of the others, and check every segment (the last one too) against its own minimum. For narration only, count characters as code points: every Thai letter, vowel mark and tone mark counts one, and spaces count too. The lines together read as one continuous script.`,
     "Every `videoPrompt` must say that the quoted Thai line is spoken exactly once, and that no line, in whole or in part, is ever repeated or spoken again. After the line ends, show product shots with ambient sound or music and no more speech.",
     '`videoPrompt` of segment 0 is an English image-to-video prompt: describe the vertical 9:16 scene as in the style above, then include that segment\'s Thai line exactly as in its `narration`, character for character, inside double quotes, introduced by "voiceover in Thai".',
     'Every later segment\'s `videoPrompt` must say to continue the same scene, with the same people, hands or character, product and setting, and must say not to re-speak any line from the earlier segments: describe what happens next, then include that segment\'s Thai line exactly as in its `narration`, inside double quotes, introduced by "voiceover in Thai". Never quote or copy an earlier segment\'s line there, not even to forbid it, and every segment\'s line must be new content, not a rewording of an earlier line.',
@@ -62,7 +69,7 @@ export function segmentedSystemPrompt(p: SegmentedPromptParams): string {
     ...(banned.length ? [`Banned words, never to appear in \`narration\`, \`overlay\`, \`postCaption\` or \`hashtags\` (JSON list): ${JSON.stringify(banned)}.`] : []),
     style.text === "none"
       ? `No on-screen text is shown for this clip, so \`overlay\` is not used and is not checked: give the shortest valid value (a title and ${OVERLAY_CALLOUTS_MIN} callouts) and do not spend effort on it.`
-      : `\`overlay\` is short on-screen Thai text: \`title\` at most ${OVERLAY_TITLE_MAX} visible characters (ตัวอักษรที่มองเห็น) and \`callouts\` ${OVERLAY_CALLOUTS_MIN} to ${OVERLAY_CALLOUTS_MAX} items of at most ${OVERLAY_CALLOUT_MAX} visible characters each; a vowel or tone mark counts together with its letter, so count what a reader sees, not code points. An item over the limit is dropped from the video. It is normal written text (the written form such as "2 in 1" is fine here), not spoken Thai, and must not claim anything outside the product data. Overlay style: ${textStyle}.`,
+      : `\`overlay\` is short on-screen Thai text: \`title\` at most ${OVERLAY_TITLE_MAX} visible characters (ตัวอักษรที่มองเห็น) and \`callouts\` ${OVERLAY_CALLOUTS_MIN} to ${OVERLAY_CALLOUTS_MAX} items of at most ${OVERLAY_CALLOUT_MAX} visible characters each; a vowel or tone mark counts together with its letter, so for the overlay only (not narration) count what a reader sees (graphemes), not code points. An item over the limit is dropped from the video. It is normal written text (the written form such as "2 in 1" is fine here), not spoken Thai, and must not claim anything outside the product data. Overlay style: ${textStyle}.`,
     "`postCaption` is a Thai post caption; `hashtags` is a list of relevant hashtags.",
     "Use the brand spelling given in the data exactly, if provided.",
   ].join("\n");

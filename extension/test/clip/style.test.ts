@@ -4,7 +4,8 @@ import { resumeJobs, runClip } from "../../lib/clip/run";
 import { getJob, putJob } from "../../lib/db";
 import { DEFAULT_CLIP_DEFAULTS, LEGACY_STYLE, type ResolvedStyle } from "../../lib/style/catalog";
 import { characterText, handsText, resolveStyle, sceneCharacterText } from "../../lib/style/resolve";
-import { FILL, planJson, product, setup } from "./fake";
+import { segmentFloor } from "../../lib/plan/prompt";
+import { FILL, FILL2, FILL3, planJson, product, setup } from "./fake";
 
 const style = (over: Partial<ResolvedStyle> = {}): ResolvedStyle => ({ scene: "review_demo", tone: "fun", text: "promo", character: { type: "none" }, banned: [], pronunciations: [], ...over });
 /** `head` is padded with FILL so the line is inside the narration window; pass pad=false to keep it as is. */
@@ -352,7 +353,7 @@ describe("post-validation: one re-plan, then fail before any video POST", () => 
     const { fake, deps } = await setup({ planAt: (n) => (n === 1 ? plan("สั้นมาก", undefined, false) : plan("")) });
     expect((await runClip(product(), { seconds: 10, confirm: true, style: style() }, deps)).state).toBe("done");
     expect(fake.plannerPosts()).toHaveLength(2);
-    const floor = Math.ceil(10 * 14 * 0.6);
+    const floor = segmentFloor(0, { segments: 1, baseSeconds: 10, extendSeconds: 10, maxThaiCharsPerSecond: 14 });
     const edge = await setup({ plan: { ...planJson(1, "ก".repeat(floor)), overlay: { title: "t", callouts: ["a", "b"] } } });
     expect((await runClip(product(), { seconds: 10, confirm: true, style: style() }, edge.deps)).state).toBe("done");
     expect(edge.fake.plannerPosts()).toHaveLength(1);
@@ -369,6 +370,44 @@ describe("post-validation: one re-plan, then fail before any video POST", () => 
     expect(r).toMatchObject({ state: "failed", reason: "บทสั้นเกินไป" });
     expect(fake.plannerPosts()).toHaveLength(2);
     expect(fake.interactionPosts()).toHaveLength(0);
+  });
+
+  /** A 3-segment plan whose lines have the given lengths (code points), each a different slice so the repeat check stays quiet. */
+  const planOfLengths = (lengths: number[]) => {
+    const src = [FILL, FILL2, FILL3].map((t) => [...t]);
+    const segments = lengths.map((n, k) => {
+      const narration = src[k]!.slice(0, n).join("");
+      return { videoPrompt: `${k ? "Continue the same scene. " : "Vertical 9:16 scene. "}voiceover in Thai "${narration}"`, narration };
+    });
+    return { ...planJson(3), segments };
+  };
+
+  it("a plausible 30 s plan (100 / 75 / 72 characters) passes: the old 60% floor (84) rejected it", async () => {
+    const { fake, deps } = await setup({ segments: 3, plan: planOfLengths([100, 75, 72]) });
+    const r = await runClip(product(), { seconds: 30, confirm: true, style: style() }, deps);
+    expect(r.state).toBe("done");
+    expect(fake.plannerPosts()).toHaveLength(1);
+  });
+
+  it("a 30 s plan with one segment under the floor: the feedback names the segment, its count, the minimum and the aim", async () => {
+    const { fake, deps } = await setup({ segments: 3, plan: planOfLengths([100, 41, 90]) });
+    const r = await runClip(product(), { seconds: 30, confirm: true, style: style() }, deps);
+    expect(r).toMatchObject({ state: "failed", reason: "บทสั้นเกินไป" });
+    expect(fake.plannerPosts()).toHaveLength(2);
+    const fb = userOf(fake.plannerPosts()[1]!);
+    expect(fb).toContain("segment 1: 41/70 characters, write at least 70 (aim for about 105)");
+    expect(fb).not.toContain("segment 0: 100/");
+    expect(fb).not.toContain("segment 2: 90/");
+    expect(fake.interactionPosts()).toHaveLength(0);
+  });
+
+  it("an over-long line names its segment and maximum", async () => {
+    const p = planOfLengths([100, 75, 72]);
+    p.segments[2]!.narration = FILL3 + FILL3;
+    p.segments[2]!.videoPrompt = `Continue. voiceover in Thai "${p.segments[2]!.narration}"`;
+    const { fake, deps } = await setup({ segments: 3, plan: p });
+    await runClip(product(), { seconds: 30, confirm: true, style: style() }, deps);
+    expect(userOf(fake.plannerPosts()[1]!)).toContain(`segment 2: ${[...FILL3 + FILL3].length}/140 characters, write at most 140`);
   });
 
   it("banned entries are trimmed and blank ones ignored (a blank entry never matches everything)", async () => {

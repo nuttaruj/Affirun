@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { segmentedSystemPrompt, userText } from "../lib/plan/prompt";
+import { NARRATION_FLOOR_RATIO, NARRATION_FLOOR_RATIO_LONG, segmentBudget, segmentFloor, segmentTarget, segmentedSystemPrompt, userText } from "../lib/plan/prompt";
 import { OVERLAY_CALLOUT_MAX, OVERLAY_TITLE_MAX, graphemeLen, parseSegmentedPlan, segmentedPlanJsonSchema } from "../lib/plan/schema";
 import { ANIMAL_KINDS, DEFAULT_CLIP_DEFAULTS, GENDERS, AGES, SCENES, TEXT_STYLES, TONES, type Character, type ClipDefaults, type ResolvedStyle } from "../lib/style/catalog";
 import { characterText, handsText, resolveStyle, styleProblem } from "../lib/style/resolve";
@@ -126,6 +126,24 @@ describe("segmentedSystemPrompt", () => {
     expect(p).toContain("at least 84 and 84 characters");
     expect(p).not.toContain("keep speaking");
     expect(segmentedSystemPrompt(params)).toContain("spoken exactly once");
+  });
+
+  it("budget, floor and aim for 1, 2 and 3 segments: every segment lasts 10 s, so the numbers are per segment (the floor relaxes only at 3+ segments)", () => {
+    expect([NARRATION_FLOOR_RATIO, NARRATION_FLOOR_RATIO_LONG]).toEqual([0.6, 0.5]);
+    // 1-2 segments keep the 60% floor, 3 or more use 50%
+    for (const [segments, floor, target] of [[1, 84, 112], [2, 84, 112], [3, 70, 105]] as const) {
+      const p = { ...params, segments };
+      for (let k = 0; k < segments; k++) expect([segmentFloor(k, p), segmentTarget(k, p), segmentBudget(k, p)]).toEqual([floor, target, 140]);
+      const text = segmentedSystemPrompt({ ...p, style: style() });
+      expect(text).toContain(`exactly ${segments} items`);
+      expect(text).toContain("at most 140 characters for segment 0 and at most 140 for the others");
+      expect(text).toContain(`at least ${floor} and ${floor} characters`);
+      expect(text).toContain(`about ${target} characters for segment 0 and ${target} for each of the others`);
+      expect(text).toContain("spaces count too");
+      expect(text).toContain("for the overlay only (not narration) count what a reader sees (graphemes)");
+    }
+    // the OpenRouter path scales the rate with the clip length
+    expect(segmentFloor(0, { ...params, segments: 1, maxThaiCharsPerSecond: 7 })).toBe(42);
   });
 
   it("the re-plan feedback goes in the user message, outside the data block", () => {
