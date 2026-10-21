@@ -1,0 +1,423 @@
+{
+  "code": 0,
+  "msg": "success",
+  "data": {
+    "list": [
+      {
+        "item_id": 9000001,
+        "long_link": "https://example.test/aff/FAKE9000001",
+        "product_link": "https://example.test/product/9000001",
+        "default_commission_rate": "11%",
+        "seller_commission_rate": "5%",
+        "batch_item_for_item_card_full": {
+          "itemid": 9000001,
+          "shopid": 1001,
+          "name": "Fake product 9000001",
+          "image": "fakeimg9000001a",
+          "images": [
+            "fakeimg9000001a",
+            "fakeimg9000001b",
+            "fakeimg9000001c",
+            "fakeimg9000001d",
+            "fakeimg9000001e"
+          ],
+          "price_min": 27400000,
+          "price_min_before_discount": 35000000,
+          "sold": 47,
+          "historical_sold": 141,
+          "stock": 100,
+          "catid": 100636,
+          "item_rating": {
+            "rating_star": 3.9,
+            "rating_count": [
+              16,
+              0,
+              1,
+              2,
+              3,
+              10
+            ]
+          },
+          "shop_name": "Fake Shop 1001",
+          "shop_rating": 4.8,
+          "is_adult": false,
+          "video_info_list": []
+        }
+      },
+      {
+        "item_id": 9000002,
+        "long_link": "https://example.test/aff/FAKE9000002",
+        "product_link": "https://example.test/product/9000002",
+        "default_commission_rate": "11%",
+        "seller_commission_rate": "5%",
+        "batch_item_for_item_card_full": {
+          "itemid": 9000002,
+          "shopid": 1002,
+          "name": "Fake product 9000002",
+          "image": "fakeimg9000002a",
+          "images": [
+            "fakeimg9000002a",
+            "fakeimg9000002b",
+            "fakeimg9000002c",
+            "fakeimg9000002d",
+            "fakeimg9000002e"
+          ],
+          "price_min": 15000000,
+          "price_min_before_discount": 35000000,
+          "sold": 500,
+          "historical_sold": 1500,
+          "stock": 100,
+          "catid": 100636,
+          "item_rating": {
+            "rating_star": 4.8,
+            "rating_count": [
+              200,
+              0,
+              0,
+              0,
+              0,
+              200
+            ]
+          },
+          "shop_name": "Fake Shop 1002",
+          "shop_rating": 4.8,
+          "is_adult": false,
+          "video_info_list": []
+        }
+      },
+      {
+        "item_id": 9000003,
+        "long_link": "https://example.test/aff/FAKE9000003",
+        "product_link": "https://example.test/product/9000003",
+        "default_commission_rate": "11%",
+        "seller_commission_rate": "5%",
+        "batch_item_for_item_card_full": {
+          "itemid": 9000003,
+          "shopid": 1002,
+          "name": "Fake product 9000003",
+          "image": "fakeimg9000003a",
+          "images": [
+            "fakeimg9000003a",
+            "fakeimg9000003b",
+            "fakeimg9000003c",
+            "fakeimg9000003d",
+            "fakeimg9000003e"
+          ],
+          "price_min": 15000000,
+          "price_min_before_discount": 35000000,
+          "sold": 400,
+          "historical_sold": 1200,
+          "stock": 100,
+          "catid": 100636,
+          "item_rating": {
+            "rating_star": 4.6,
+            "rating_count": [
+              90,
+              0,
+              0,
+              0,
+              0,
+              90
+            ]
+          },
+          "shop_name": "Fake Shop 1002",
+          "shop_rating": 4.8,
+          "is_adult": false,
+          "video_info_list": []
+        }
+      },
+      {
+        "item_id": 9000004,
+        "long_link": "https://example.test/aff/FAKE9000004",
+        "product_link": "https://example.test/product/9000004",
+        "default_commission_rate": "11%",
+        "seller_commission_rate": "5%",
+        "batch_item_for_item_card_full": {
+          "itemid": 9000004,
+          "shopid": 1002,
+          "name": "Fake product 9000004",
+          "image": "fakeimg9000004a",
+          "images": [
+            "fakeimg9000004a",
+            "fakeimg9000004b",
+            "fakeimg9000004c",
+            "fakeimg9000004d",
+            "fakeimg9000004e"
+          ],
+          "price_min": 15000000,
+          "price_min_before_discount": 35000000,
+          "sold": 300,
+          "historical_sold": 900,
+          "stock": 100,
+          "catid": 100636,
+          "item_rating": {
+            "rating_star": 4.2,
+            "rating_count": [
+              50,
+              0,
+              0,
+              0,
+              0,
+              50
+            ]
+          },
+          "shop_name": "Fake Shop 1002",
+          "shop_rating": 4.8,
+          "is_adult": false,
+          "video_info_list": []
+        }
+      },
+      {
+        "item_id": 9000005,
+        "long_link": "https://example.test/aff/FAKE9000005",
+        "product_link": "https://example.test/product/9000005",
+        "default_commission_rate": "11%",
+        "seller_commission_rate": "5%",
+        "batch_item_for_item_card_full": {
+          "itemid": 9000005,
+          "shopid": 1002,
+          "name": "Fake product 9000005",
+          "image": "fakeimg9000005a",
+          "images": [
+            "fakeimg9000005a",
+            "fakeimg9000005b",
+            "fakeimg9000005c",
+            "fakeimg9000005d",
+            "fakeimg9000005e"
+          ],
+          "price_min": 15000000,
+          "price_min_before_discount": 35000000,
+          "sold": 200,
+          "historical_sold": 600,
+          "stock": 100,
+          "catid": 100636,
+          "item_rating": {
+            "rating_star": 4.9,
+            "rating_count": [
+              40,
+              0,
+              0,
+              0,
+              0,
+              40
+            ]
+          },
+          "shop_name": "Fake Shop 1002",
+          "shop_rating": 4.8,
+          "is_adult": false,
+          "video_info_list": []
+        }
+      },
+      {
+        "item_id": 9000006,
+        "long_link": "https://example.test/aff/FAKE9000006",
+        "product_link": "https://example.test/product/9000006",
+        "default_commission_rate": "11%",
+        "seller_commission_rate": "5%",
+        "batch_item_for_item_card_full": {
+          "itemid": 9000006,
+          "shopid": 1003,
+          "name": "Fake product 9000006",
+          "image": "fakeimg9000006a",
+          "images": [
+            "fakeimg9000006a",
+            "fakeimg9000006b",
+            "fakeimg9000006c",
+            "fakeimg9000006d",
+            "fakeimg9000006e"
+          ],
+          "price_min": 27400000,
+          "price_min_before_discount": 35000000,
+          "sold": 900,
+          "historical_sold": 2700,
+          "stock": 100,
+          "catid": 100636,
+          "item_rating": {
+            "rating_star": 3.9,
+            "rating_count": [
+              16,
+              0,
+              1,
+              2,
+              3,
+              10
+            ]
+          },
+          "shop_name": "Fake Shop 1003",
+          "shop_rating": 4.8,
+          "is_adult": true,
+          "video_info_list": []
+        }
+      },
+      {
+        "item_id": 9000007,
+        "long_link": "https://example.test/aff/FAKE9000007",
+        "product_link": "https://example.test/product/9000007",
+        "default_commission_rate": "11%",
+        "seller_commission_rate": "5%",
+        "batch_item_for_item_card_full": {
+          "itemid": 9000007,
+          "shopid": 1004,
+          "name": "Fake product 9000007",
+          "image": "fakeimg9000007a",
+          "images": [
+            "fakeimg9000007a",
+            "fakeimg9000007b",
+            "fakeimg9000007c",
+            "fakeimg9000007d",
+            "fakeimg9000007e"
+          ],
+          "price_min": 27400000,
+          "price_min_before_discount": 35000000,
+          "sold": 900,
+          "historical_sold": 2700,
+          "stock": 0,
+          "catid": 100636,
+          "item_rating": {
+            "rating_star": 3.9,
+            "rating_count": [
+              16,
+              0,
+              1,
+              2,
+              3,
+              10
+            ]
+          },
+          "shop_name": "Fake Shop 1004",
+          "shop_rating": 4.8,
+          "is_adult": false,
+          "video_info_list": []
+        }
+      },
+      {
+        "item_id": 9000008,
+        "long_link": "https://example.test/aff/FAKE9000008",
+        "product_link": "https://example.test/product/9000008",
+        "default_commission_rate": "11%",
+        "seller_commission_rate": "5%",
+        "batch_item_for_item_card_full": {
+          "itemid": 9000008,
+          "shopid": 1005,
+          "name": "Fake product 9000008",
+          "image": "fakeimg9000008a",
+          "images": [
+            "fakeimg9000008a",
+            "fakeimg9000008b",
+            "fakeimg9000008c",
+            "fakeimg9000008d",
+            "fakeimg9000008e"
+          ],
+          "price_min": 27400000,
+          "price_min_before_discount": 35000000,
+          "sold": 0,
+          "historical_sold": 0,
+          "stock": 100,
+          "catid": 100636,
+          "item_rating": {
+            "rating_star": 3.9,
+            "rating_count": [
+              16,
+              0,
+              1,
+              2,
+              3,
+              10
+            ]
+          },
+          "shop_name": "Fake Shop 1005",
+          "shop_rating": 4.8,
+          "is_adult": false,
+          "video_info_list": []
+        }
+      },
+      {
+        "item_id": 9000009,
+        "long_link": "https://example.test/aff/FAKE9000009",
+        "product_link": "https://example.test/product/9000009",
+        "default_commission_rate": "11%",
+        "seller_commission_rate": "5%",
+        "batch_item_for_item_card_full": {
+          "itemid": 9000009,
+          "shopid": 1006,
+          "name": "Fake product 9000009",
+          "image": "fakeimg9000009a",
+          "images": [
+            "fakeimg9000009a",
+            "fakeimg9000009b",
+            "fakeimg9000009c",
+            "fakeimg9000009d",
+            "fakeimg9000009e"
+          ],
+          "price_min": 27400000,
+          "price_min_before_discount": 35000000,
+          "sold": 20,
+          "historical_sold": 60,
+          "stock": 100,
+          "catid": 100630,
+          "item_rating": {
+            "rating_star": 0,
+            "rating_count": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ]
+          },
+          "shop_name": "Fake Shop 1006",
+          "shop_rating": 4.8,
+          "is_adult": false,
+          "video_info_list": []
+        }
+      },
+      {
+        "item_id": 9000010,
+        "long_link": "https://example.test/aff/FAKE9000010",
+        "product_link": "https://example.test/product/9000010",
+        "seller_commission_rate": "5%",
+        "batch_item_for_item_card_full": {
+          "itemid": 9000010,
+          "shopid": 1007,
+          "name": "Fake product 9000010",
+          "image": "fakeimg9000010a",
+          "images": [
+            "fakeimg9000010a",
+            "fakeimg9000010b",
+            "fakeimg9000010c",
+            "fakeimg9000010d",
+            "fakeimg9000010e"
+          ],
+          "price_min": 27400000,
+          "price_min_before_discount": 35000000,
+          "sold": 47,
+          "historical_sold": 141,
+          "stock": 100,
+          "catid": 100636,
+          "item_rating": {
+            "rating_star": 3.9,
+            "rating_count": [
+              16,
+              0,
+              1,
+              2,
+              3,
+              10
+            ]
+          },
+          "shop_name": "Fake Shop 1007",
+          "shop_rating": 4.8,
+          "is_adult": false,
+          "video_info_list": []
+        }
+      },
+      {
+        "long_link": "https://example.test/aff/FAKEbad",
+        "batch_item_for_item_card_full": {
+          "name": "no id"
+        }
+      }
+    ]
+  }
+}

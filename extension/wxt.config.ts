@@ -4,9 +4,9 @@ export default defineConfig({
   modules: ["@wxt-dev/module-react"],
   manifest: {
     name: "Affirun",
-    description: "เก็บสินค้า Shopee Affiliate และส่งไปทำคลิป",
-    permissions: ["sidePanel", "storage"],
-    host_permissions: ["https://affiliate.shopee.co.th/*", "http://127.0.0.1/*"],
+    description: "เก็บสินค้า Shopee Affiliate จัดอันดับ และสร้างคลิปในเครื่องคุณ",
+    permissions: ["sidePanel", "storage", "unlimitedStorage"],
+    host_permissions: ["https://affiliate.shopee.co.th/*", "https://generativelanguage.googleapis.com/*"],
     action: { default_title: "Affirun" },
   },
 });

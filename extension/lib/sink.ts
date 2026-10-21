@@ -1,4 +1,4 @@
-import { ApiError, postProducts, type ApiConfig } from "./api";
+import { normalize, type Product } from "./research/shopee";
 
 export interface SinkResult {
   saved: number;
@@ -8,21 +8,22 @@ export interface SinkResult {
   failed?: { page: number; error: unknown };
 }
 
-/** Posts each collected page on its own and stops at the first failure, so one bad page never loses the others. */
-export function createPageSink(cfg: ApiConfig, post: typeof postProducts = postProducts) {
+/** Normalizes and saves each collected page on its own and stops at the first failure, so one bad page never loses the others. */
+export function createPageSink(save: (products: Product[]) => Promise<unknown>, now: () => Date = () => new Date()) {
   const result: SinkResult = { saved: 0, skipped: 0, pagesSaved: 0 };
   return {
     result,
     async push(page: number, items: unknown[]): Promise<boolean> {
       if (result.failed) return false;
       try {
-        const r = await post(cfg, items);
-        result.saved += r.upserted;
-        result.skipped += r.skipped;
+        const { products, skipped } = normalize(items, now());
+        await save(products);
+        result.saved += products.length;
+        result.skipped += skipped;
         result.pagesSaved++;
         return true;
-      } catch (error) {
-        result.failed = { page, error: error instanceof ApiError ? error : new Error("post failed") };
+      } catch {
+        result.failed = { page, error: new Error("save failed") };
         return false;
       }
     },

@@ -1,46 +1,40 @@
 import { useEffect, useRef, useState } from "react";
-import { ApiError, exportProduct, getRanked, isShopeeImageUrl, makeClipCommand, type ApiConfig, type RankedProduct } from "../../lib/api";
 import { DEFAULT_PAGES, MAX_PAGES, clampPages } from "../../lib/collector";
+import { listProducts, openDb, upsertProducts } from "../../lib/db";
 import { CATEGORIES, STOP_TEXT, type CollectRequest, type CollectResponse, type PageMessage } from "../../lib/messages";
+import { select, type Ranked } from "../../lib/research/score";
+import { isShopeeImageUrl } from "../../lib/research/shopee";
+import { KEY_STORAGE_NOTE, getGeminiKey, setGeminiKey, testGeminiKey } from "../../lib/settings";
 import { createPageSink } from "../../lib/sink";
-
-const DEFAULT_URL = "http://127.0.0.1:8787";
-
-const errText = (e: unknown): string => {
-  if (e instanceof ApiError) {
-    if (e.status === 401) return "token ไม่ถูกต้อง";
-    if (e.status === 403) return "backend ไม่ยอมรับ extension นี้ (ตรวจ AFFIRUN_EXTENSION_ID)";
-    if (e.status === 409) return "สินค้านี้ส่งไปทำคลิปแล้ว";
-    if (e.status === 0) return "backend ตอบกลับในรูปแบบที่ไม่คาดคิด";
-    return `backend ตอบ ${e.status} (${e.code})`;
-  }
-  return "เชื่อมต่อ backend ไม่ได้ ตรวจว่ารัน pnpm serve อยู่";
-};
 
 async function findShopeeTab(): Promise<number | null> {
   const tabs = await chrome.tabs.query({ url: "https://affiliate.shopee.co.th/*" });
   return tabs.find((t) => t.id !== undefined)?.id ?? null;
 }
 
+let dbPromise: Promise<IDBDatabase> | null = null;
+const getDb = () => (dbPromise ??= openDb());
+
+async function rank(catId: number | null): Promise<Ranked[]> {
+  const all = await listProducts(await getDb());
+  return select(all, { top: 10, ...(catId !== null ? { catId } : {}) });
+}
+
 export function App() {
-  const [baseUrl, setBaseUrl] = useState(DEFAULT_URL);
-  const [token, setToken] = useState("");
+  const [geminiKey, setKey] = useState("");
+  const [keyStatus, setKeyStatus] = useState("");
   const [pages, setPages] = useState(DEFAULT_PAGES);
   const [collecting, setCollecting] = useState(false);
-  const [sending, setSending] = useState<Record<string, boolean>>({});
   const tabRef = useRef<number | null>(null);
   const sinkRef = useRef<ReturnType<typeof createPageSink> | null>(null);
   const [cat, setCat] = useState("");
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
-  const [rows, setRows] = useState<RankedProduct[]>([]);
-  const [exported, setExported] = useState<Record<string, { dir: string } | string>>({});
+  const [rows, setRows] = useState<Ranked[]>([]);
+  const catId = cat === "" ? null : Number(cat);
 
   useEffect(() => {
-    void chrome.storage.local.get(["baseUrl", "token"]).then((v) => {
-      if (typeof v.baseUrl === "string") setBaseUrl(v.baseUrl);
-      if (typeof v.token === "string") setToken(v.token);
-    });
+    void getGeminiKey().then(setKey);
     const onMsg = (m: PageMessage, sender: chrome.runtime.MessageSender, sendResponse: (r: { ok: boolean }) => void) => {
       if (sender.id !== chrome.runtime.id || m?.type !== "affirun:page" || !sinkRef.current) return false;
       setStatus(`กำลังเก็บหน้า ${m.page}/${m.total} ...`);
@@ -51,18 +45,25 @@ export function App() {
     return () => chrome.runtime.onMessage.removeListener(onMsg);
   }, []);
 
-  const cfg = (): ApiConfig => ({ baseUrl, token });
-  const catId = cat === "" ? null : Number(cat);
+  // The list survives closing and reopening the panel: it is read back from IndexedDB, not kept in memory.
+  useEffect(() => {
+    void rank(catId).then(setRows, () => setStatus("อ่านรายการสินค้าที่บันทึกไว้ไม่สำเร็จ"));
+  }, [catId]);
 
-  const saveSettings = async () => {
-    await chrome.storage.local.set({ baseUrl, token });
-    setStatus("บันทึกการตั้งค่าแล้ว");
+  const saveKey = async () => {
+    await setGeminiKey(geminiKey);
+    setKeyStatus("บันทึก key แล้ว");
+  };
+
+  const testKey = async () => {
+    setKeyStatus("กำลังทดสอบ key ...");
+    const r = await testGeminiKey(geminiKey);
+    setKeyStatus(r.ok ? "key ใช้งานได้" : r.error);
   };
 
   const run = async () => {
     setBusy(true);
     setCollecting(true);
-    setRows([]);
     try {
       const tabId = await findShopeeTab();
       if (tabId === null) {
@@ -70,7 +71,8 @@ export function App() {
         return;
       }
       tabRef.current = tabId;
-      const sink = createPageSink(cfg());
+      const db = await getDb();
+      const sink = createPageSink((products) => upsertProducts(db, products));
       sinkRef.current = sink;
       setStatus("กำลังเริ่มเก็บ...");
       const req: CollectRequest = { type: "affirun:collect", catId, pages: clampPages(pages) };
@@ -88,17 +90,11 @@ export function App() {
       const { result } = resp;
       const { saved, skipped, pagesSaved, failed } = sink.result;
       let note = `${STOP_TEXT[result.stopped]}${result.detail ? ` (${result.detail})` : ""} · เก็บ ${result.pages} หน้า · บันทึก ${saved} ข้าม ${skipped}`;
-      if (failed) note = `บันทึกหน้า ${failed.page} ไม่สำเร็จ: ${errText(failed.error)} · หน้าก่อนหน้า (${pagesSaved} หน้า) บันทึกแล้ว`;
-      if (pagesSaved > 0) {
-        try {
-          setRows(await getRanked(cfg(), { top: 10, cat: catId }));
-        } catch (e) {
-          note += ` · ดึงรายการแนะนำไม่สำเร็จ: ${errText(e)}`;
-        }
-      }
+      if (failed) note = `บันทึกหน้า ${failed.page} ไม่สำเร็จ · หน้าก่อนหน้า (${pagesSaved} หน้า) บันทึกแล้ว`;
       setStatus(note);
+      if (pagesSaved > 0) setRows(await rank(catId));
     } catch (e) {
-      setStatus(e instanceof RangeError ? "จำนวนหน้าไม่ถูกต้อง" : errText(e));
+      setStatus(e instanceof RangeError ? "จำนวนหน้าไม่ถูกต้อง" : "เก็บสินค้าไม่สำเร็จ");
     } finally {
       sinkRef.current = null;
       tabRef.current = null;
@@ -112,32 +108,19 @@ export function App() {
     setStatus("กำลังหยุดหลังหน้าปัจจุบัน...");
   };
 
-  const send = async (id: string) => {
-    if (sending[id]) return;
-    setSending((s) => ({ ...s, [id]: true }));
-    try {
-      const { dir } = await exportProduct(cfg(), id);
-      setExported((s) => ({ ...s, [id]: { dir } }));
-    } catch (e) {
-      setExported((s) => ({ ...s, [id]: errText(e) }));
-    } finally {
-      setSending((s) => ({ ...s, [id]: false }));
-    }
-  };
-
   return (
     <main style={{ fontFamily: "sans-serif", padding: 8, fontSize: 13 }}>
       <h1 style={{ fontSize: 16 }}>Affirun</h1>
       <fieldset>
         <legend>ตั้งค่า</legend>
         <label>
-          Backend URL <input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} />
-        </label>
-        <br />
-        <label>
-          Token <input type="password" value={token} onChange={(e) => setToken(e.target.value)} />
+          Gemini API key <input type="password" autoComplete="off" value={geminiKey} onChange={(e) => setKey(e.target.value)} />
         </label>{" "}
-        <button onClick={() => void saveSettings()}>บันทึก</button>
+        <button onClick={() => void saveKey()}>บันทึก</button> <button onClick={() => void testKey()}>ทดสอบ key</button>
+        <p style={{ margin: "4px 0" }}>{KEY_STORAGE_NOTE}</p>
+        <p role="status" style={{ margin: 0 }}>
+          {keyStatus}
+        </p>
       </fieldset>
       <p>
         <label>
@@ -164,7 +147,7 @@ export function App() {
             }}
           />
         </label>{" "}
-        <button disabled={busy || !token} onClick={() => void run()}>
+        <button disabled={busy} onClick={() => void run()}>
           เก็บสินค้า
         </button>{" "}
         <button disabled={!collecting} onClick={cancel}>
@@ -186,32 +169,21 @@ export function App() {
             </tr>
           </thead>
           <tbody>
-            {rows.map((r, i) => {
-              const ex = exported[r.product.id];
-              return (
-                <tr key={r.product.id}>
-                  <td>{i + 1}</td>
-                  <td>{r.product.images[0] && isShopeeImageUrl(r.product.images[0]) && <img src={r.product.images[0]} width={40} alt="" />}</td>
-                  <td>{r.product.title}</td>
-                  <td>{r.product.priceTHB === null ? "-" : `฿${r.product.priceTHB}`}</td>
-                  <td>{r.product.commissionTHB === null ? "-" : `฿${r.product.commissionTHB.toFixed(0)}`}</td>
-                  <td>{r.reason}</td>
-                  <td>
-                    <button disabled={typeof ex === "object" || sending[r.product.id] === true} onClick={() => void send(r.product.id)}>
-                      ส่งไปทำคลิป
-                    </button>
-                    {typeof ex === "string" && <div role="alert">{ex}</div>}
-                    {typeof ex === "object" && (
-                      <div>
-                        <div>บันทึกที่ {ex.dir}</div>
-                        <code>{makeClipCommand(ex.dir)}</code>{" "}
-                        <button onClick={() => void navigator.clipboard.writeText(makeClipCommand(ex.dir))}>คัดลอกคำสั่ง</button>
-                      </div>
-                    )}
-                  </td>
-                </tr>
-              );
-            })}
+            {rows.map((r, i) => (
+              <tr key={r.product.id}>
+                <td>{i + 1}</td>
+                <td>{r.product.images[0] && isShopeeImageUrl(r.product.images[0]) && <img src={r.product.images[0]} width={40} alt="" />}</td>
+                <td>{r.product.title}</td>
+                <td>{r.product.priceTHB === null ? "-" : `฿${r.product.priceTHB}`}</td>
+                <td>{r.product.commissionTHB === null ? "-" : `฿${r.product.commissionTHB.toFixed(0)}`}</td>
+                <td>{r.reason}</td>
+                <td>
+                  <button disabled title="เปิดใช้งานในขั้นตอนถัดไป">
+                    สร้างคลิป
+                  </button>
+                </td>
+              </tr>
+            ))}
           </tbody>
         </table>
       )}

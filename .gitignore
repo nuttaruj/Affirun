@@ -12,3 +12,4 @@ extension/node_modules
 extension/.output
 extension/.wxt
 extension/.vitest/
+.DS_Store

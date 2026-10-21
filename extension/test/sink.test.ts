@@ -1,29 +1,29 @@
+import { IDBFactory } from "fake-indexeddb";
 import { describe, expect, it, vi } from "vitest";
-import { ApiError } from "../lib/api";
+import { listProducts, openDb, upsertProducts } from "../lib/db";
 import { createPageSink } from "../lib/sink";
+import fixture from "./fixtures/shopee-product-list.json" with { type: "json" };
 
-const cfg = { baseUrl: "http://127.0.0.1:8787", token: "t" };
+const NOW = new Date("2026-10-21T00:00:00Z");
+const list = fixture.data.list;
 
 describe("page sink", () => {
-  it("posts every page on its own and sums the counts", async () => {
-    const post = vi.fn(async () => ({ upserted: 20, skipped: 1 }));
-    const sink = createPageSink(cfg, post);
-    expect(await sink.push(1, [1])).toBe(true);
-    expect(await sink.push(2, [2])).toBe(true);
-    expect(sink.result).toEqual({ saved: 40, skipped: 2, pagesSaved: 2 });
-    expect(post).toHaveBeenCalledTimes(2);
+  it("normalizes and saves every page on its own and sums the counts", async () => {
+    const db = await openDb("t", new IDBFactory());
+    const sink = createPageSink((p) => upsertProducts(db, p, NOW), () => NOW);
+    expect(await sink.push(1, list.slice(0, 6))).toBe(true);
+    expect(await sink.push(2, list.slice(6))).toBe(true);
+    expect(sink.result).toEqual({ saved: 10, skipped: 1, pagesSaved: 2 });
+    expect(await listProducts(db)).toHaveLength(10);
   });
 
   it("keeps earlier pages, names the failed page and refuses later ones", async () => {
-    const post = vi.fn()
-      .mockResolvedValueOnce({ upserted: 20, skipped: 0 })
-      .mockRejectedValueOnce(new ApiError(413, "too large"));
-    const sink = createPageSink(cfg, post);
-    expect(await sink.push(1, [])).toBe(true);
-    expect(await sink.push(2, [])).toBe(false);
-    expect(await sink.push(3, [])).toBe(false);
-    expect(post).toHaveBeenCalledTimes(2);
-    expect(sink.result).toMatchObject({ saved: 20, pagesSaved: 1, failed: { page: 2 } });
-    expect((sink.result.failed!.error as ApiError).status).toBe(413);
+    const save = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("quota"));
+    const sink = createPageSink(save, () => NOW);
+    expect(await sink.push(1, list.slice(0, 2))).toBe(true);
+    expect(await sink.push(2, list.slice(2, 4))).toBe(false);
+    expect(await sink.push(3, list.slice(4, 6))).toBe(false);
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(sink.result).toMatchObject({ saved: 2, pagesSaved: 1, failed: { page: 2 } });
   });
 });
