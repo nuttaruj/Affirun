@@ -8,7 +8,10 @@ import { estimateOpenRouter } from "../../lib/openrouter/estimate";
 import { listVideoModels, selectableDurations, selectableModels, type VideoModelInfo } from "../../lib/openrouter/video";
 import {
   KEY_STORAGE_NOTE,
+  cleanClipDefaults,
+  getClipDefaults,
   getGeminiKey,
+  setClipDefaults,
   getOpenRouterKey,
   getOpenRouterModel,
   getProvider,
@@ -22,6 +25,25 @@ import {
 import { clearAll, getBatch, getRoundStart, isAffiliateUrl, refreshTab, viewCandidates, type ViewMode } from "../../lib/sink";
 import { clipCooldowns, withCooldown } from "../../lib/clip/cooldown";
 import { CLIP_LENGTHS, confirmText, createClipController, fmtUsd, type ClipController } from "./clips";
+import { QUEUE_FIELD, type QueueItem } from "../../lib/clip/queue";
+import {
+  AGES,
+  ANIMAL_KINDS,
+  DEFAULT_CLIP_DEFAULTS,
+  GENDERS,
+  RANDOM,
+  SCENES,
+  TEXT_STYLES,
+  TONES,
+  optionOf,
+  type AnimalKind,
+  type Character,
+  type ClipDefaults,
+  type Gender,
+  type Option,
+  type StyleOverride,
+} from "../../lib/style/catalog";
+import { resolveStyle } from "../../lib/style/resolve";
 import type { Product } from "../../lib/research/shopee";
 import "./style.css";
 
@@ -84,6 +106,54 @@ async function rank(mode: ViewMode, tabId: number | null): Promise<{ rows: Ranke
   return { rows: select(viewCandidates(withCooldown(all, await clipCooldowns(await getDb())), mode, batch), { perShop: Infinity }), roundCount: inRound.length, lastAt, total: all.length };
 }
 
+const GENDER_LABEL: Record<Gender, string> = { female: "หญิง", male: "ชาย" };
+const ANIMAL_LABEL: Record<AnimalKind, string> = { bear: "หมี", cat: "แมว", dog: "หมา", rabbit: "กระต่าย" };
+const AGE_LABEL: Record<(typeof AGES)[number], string> = { "20s": "อายุ 20+", "30s": "อายุ 30+", "40s+": "อายุ 40+" };
+
+/** A per-product change: any of scene / tone / text / length. Missing = the default. */
+type Tweak = StyleOverride & { seconds?: number };
+
+/** Keeps only the fields that differ from "use the default"; null when nothing is left. */
+function cleanTweak(t: Tweak | undefined): Tweak | null {
+  const out: Tweak = {};
+  if (t?.scene) out.scene = t.scene;
+  if (t?.tone) out.tone = t.tone;
+  if (t?.text) out.text = t.text;
+  if (t?.seconds) out.seconds = t.seconds;
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+const labelOf = (list: readonly Option<string>[], id: string) => (id === RANDOM ? "สุ่ม" : (optionOf(list, id)?.label ?? id));
+
+function characterLabel(c: Character): string {
+  if (c.type === "thai_person") return `คนไทย ${GENDER_LABEL[c.gender]} ${AGE_LABEL[c.age]}`;
+  if (c.type === "animal_3d") return `สัตว์ 3D ${ANIMAL_LABEL[c.kind]}`;
+  return "ไม่มีตัวละคร";
+}
+
+function summaryOf(d: ClipDefaults): string {
+  return `ฉาก ${labelOf(SCENES, d.scene)} · โทน ${labelOf(TONES, d.tone)} · ตัวหนังสือ ${labelOf(TEXT_STYLES, d.text)} · ${d.seconds} วินาที · ${characterLabel(d.character)}`;
+}
+
+function Choices({ list, blank }: { list: readonly Option<string>[]; blank?: string }) {
+  return (
+    <>
+      {blank !== undefined && <option value="">{blank}</option>}
+      {list.map((o) => (
+        <option key={o.id} value={o.id}>
+          {o.label}
+        </option>
+      ))}
+      <option value={RANDOM}>สุ่ม</option>
+    </>
+  );
+}
+
+function tweakToItem(productId: string, t: Tweak | undefined): QueueItem {
+  const { seconds, ...override } = cleanTweak(t) ?? {};
+  return { productId, ...(Object.keys(override).length > 0 ? { override } : {}), ...(seconds ? { seconds } : {}) };
+}
+
 export function App() {
   const [geminiKey, setKey] = useState("");
   const [keyStatus, setKeyStatus] = useState("");
@@ -114,8 +184,29 @@ export function App() {
   const [orStatus, setOrStatus] = useState("");
   const orInfo = catalog.find((m) => m.id === orModel);
   const orDurations = orInfo ? selectableDurations(orInfo) : [];
+  const [defaults, setDefaults] = useState<ClipDefaults>(DEFAULT_CLIP_DEFAULTS);
+  /** Start stays off until the saved defaults are read: an early click must not use the factory ones. */
+  const [defaultsLoaded, setDefaultsLoaded] = useState(false);
+  const [defaultsNote, setDefaultsNote] = useState("");
+  const [draft, setDraft] = useState<ClipDefaults>(DEFAULT_CLIP_DEFAULTS);
+  const [bannedText, setBannedText] = useState("");
+  const [styleStatus, setStyleStatus] = useState("");
+  /** Product ids in the order they were ticked. */
+  const [selected, setSelected] = useState<string[]>([]);
+  const [tweaks, setTweaks] = useState<Record<string, Tweak>>({});
+  const [tweakDlg, setTweakDlg] = useState<{ product: Product; value: Tweak } | null>(null);
 
   useEffect(() => {
+    void getClipDefaults().then((d) => {
+      setDefaults(d);
+      setDefaultsLoaded(true);
+      setDraft(d);
+      setBannedText(d.banned.join("\n"));
+    }).catch(() => {
+      // Unreadable: the factory defaults are used, and the user is told, so start still works.
+      setDefaultsLoaded(true);
+      setDefaultsNote("อ่านสไตล์ที่บันทึกไว้ไม่สำเร็จ ใช้ค่าเริ่มต้นของระบบ");
+    });
     void getGeminiKey().then(setKey);
     void getProvider().then(setProviderState);
     void getOpenRouterKey().then(setOrKey);
@@ -177,20 +268,28 @@ export function App() {
   // Clips: resume saved jobs once when the panel opens; Blob URLs are revoked when it closes.
   useEffect(() => {
     let off = false;
+    let onStore: Parameters<typeof chrome.storage.onChanged.addListener>[0] | undefined;
     void getDb().then((db) => {
       if (off) return;
       const c = createClipController({
         db,
         getKey: getGeminiKey,
         getOpenRouter: async () => ({ provider: await getProvider(), key: await getOpenRouterKey(), model: await getOpenRouterModel() }),
+        queueArea: chrome.storage.local,
         download: (o) => chrome.downloads.download(o),
         onChange: () => setTick((n) => n + 1),
       });
       clipsRef.current = c;
       void c.mount();
+      // Another panel changed the stored queue: show what is really there.
+      onStore = (changes, area) => {
+        if (area === "local" && QUEUE_FIELD in changes) void c.refreshQueue();
+      };
+      chrome.storage.onChanged.addListener(onStore);
     });
     return () => {
       off = true;
+      if (onStore) chrome.storage.onChanged.removeListener(onStore);
       clipsRef.current?.dispose();
       clipsRef.current = null;
     };
@@ -246,12 +345,46 @@ export function App() {
 
   const orReady =provider !== "openrouter" || (orModel !== "" && orDurations.length > 0);
 
+  const saveStyle = async () => {
+    const cleaned = cleanClipDefaults({ ...draft, banned: bannedText.split("\n") });
+    try {
+      await setClipDefaults(cleaned);
+    } catch {
+      setStyleStatus("บันทึกสไตล์ไม่สำเร็จ");
+      return;
+    }
+    setDefaults(cleaned);
+    setDraft(cleaned);
+    setBannedText(cleaned.banned.join("\n"));
+    setStyleStatus("บันทึกสไตล์แล้ว");
+  };
+  const patchDraft = (p: Partial<ClipDefaults>) => setDraft((d) => ({ ...d, ...p }));
+  const setPron = (i: number, p: Partial<{ written: string; spoken: string }>) =>
+    setDraft((d) => ({ ...d, pronunciations: d.pronunciations.map((x, j) => (j === i ? { ...x, ...p } : x)) }));
+
   const openDialog = (product: Product) => {
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setDialog({ product, seconds: provider === "openrouter" ? (orDurations[0] ?? 0) : 20 });
+    const want = tweaks[product.id]?.seconds ?? defaults.seconds;
+    setDialog({ product, seconds: provider === "openrouter" ? (orDurations.includes(want) ? want : (orDurations[0] ?? 0)) : want });
   };
 
-  const dialogOpen = dialog !== null || confirmClear;
+  const openTweak = (product: Product) => {
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setTweakDlg({ product, value: { ...tweaks[product.id] } });
+  };
+  const saveTweak = () => {
+    if (!tweakDlg) return;
+    const clean = cleanTweak(tweakDlg.value);
+    setTweaks((all) => {
+      const next = { ...all };
+      if (clean) next[tweakDlg.product.id] = clean;
+      else delete next[tweakDlg.product.id];
+      return next;
+    });
+    setTweakDlg(null);
+  };
+
+  const dialogOpen = dialog !== null || confirmClear || tweakDlg !== null;
   useEffect(() => {
     if (dialogOpen) dialogRef.current?.focus();
     else {
@@ -266,6 +399,7 @@ export function App() {
       e.stopPropagation();
       setDialog(null);
       setConfirmClear(false);
+      setTweakDlg(null);
       return;
     }
     if (e.key !== "Tab") return;
@@ -312,6 +446,8 @@ export function App() {
       setClearMsg(`ล้างสินค้าไม่สำเร็จ: ${e instanceof Error ? e.message : String(e)}`);
       return;
     }
+    // A stored queue points at products that are now gone: forget it too (through the queue lock).
+    void clipsRef.current?.clearQueue();
     reloadRef.current();
   };
 
@@ -343,6 +479,27 @@ export function App() {
   };
 
   const clips = clipsRef.current;
+  const rowIds = new Set(rows.map((r) => r.product.id));
+  const sel = selected.filter((id) => rowIds.has(id));
+  const q = clips?.queue;
+  const lenBad = provider === "openrouter" && sel.some((id) => !orDurations.includes(tweaks[id]?.seconds ?? defaults.seconds));
+  const titleOf = (id: string) => rows.find((r) => r.product.id === id)?.product.title ?? id;
+  const dropTweaks = (ids: string[]) => setTweaks((all) => Object.fromEntries(Object.entries(all).filter(([id]) => !ids.includes(id))));
+  // Unticking forgets that product's tweak, so a hidden tweak never lingers.
+  const toggle = (id: string) => {
+    if (selected.includes(id)) dropTweaks([id]);
+    setSelected((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
+  };
+  // One click here confirms the whole round: it is the user's go-ahead for every clip in it.
+  const startQueue = () => {
+    if (!clips || sel.length === 0) return;
+    const items = sel.map((id) => tweakToItem(id, tweaks[id]));
+    // The ticks and tweaks go only if the round was accepted; a refusal keeps them and shows its notice.
+    void clips.startQueue(items, defaults, () => {
+      setSelected((s) => s.filter((id) => !sel.includes(id)));
+      dropTweaks(sel);
+    });
+  };
   const est = dialog && clips ? (provider === "openrouter" ? estimateOpenRouter(orInfo, dialog.seconds) : clips.estimate(dialog.seconds)) : null;
 
   return (
@@ -438,6 +595,119 @@ export function App() {
               </p>
             </div>
           )}
+          <h2>สไตล์คลิปเริ่มต้น</h2>
+          <label className="field">
+            ฉาก
+            <select value={draft.scene} onChange={(e) => patchDraft({ scene: e.target.value as ClipDefaults["scene"] })}>
+              <Choices list={SCENES} />
+            </select>
+          </label>
+          <label className="field">
+            โทนการพูด
+            <select value={draft.tone} onChange={(e) => patchDraft({ tone: e.target.value as ClipDefaults["tone"] })}>
+              <Choices list={TONES} />
+            </select>
+          </label>
+          <label className="field">
+            ตัวหนังสือบนคลิป
+            <select value={draft.text} onChange={(e) => patchDraft({ text: e.target.value as ClipDefaults["text"] })}>
+              <Choices list={TEXT_STYLES} />
+            </select>
+          </label>
+          <label className="field">
+            ความยาว
+            <select value={draft.seconds} onChange={(e) => patchDraft({ seconds: Number(e.target.value) })}>
+              {CLIP_LENGTHS.map((n) => (
+                <option key={n} value={n}>
+                  {n} วินาที
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field">
+            ตัวละคร (ใช้เหมือนกันทุกคลิปในรอบ)
+            <select
+              value={draft.character.type}
+              onChange={(e) =>
+                patchDraft({
+                  character:
+                    e.target.value === "thai_person"
+                      ? { type: "thai_person", gender: "female", age: "20s" }
+                      : e.target.value === "animal_3d"
+                        ? { type: "animal_3d", kind: "bear" }
+                        : { type: "none" },
+                })
+              }
+            >
+              <option value="none">ไม่มีตัวละคร</option>
+              <option value="thai_person">คนไทย</option>
+              <option value="animal_3d">สัตว์ 3D</option>
+            </select>
+          </label>
+          {draft.character.type === "thai_person" && (
+            <div className="row">
+              <label className="field">
+                เพศ
+                <select value={draft.character.gender} onChange={(e) => patchDraft({ character: { ...(draft.character as Extract<Character, { type: "thai_person" }>), gender: e.target.value as Gender } })}>
+                  {GENDERS.map((g) => (
+                    <option key={g} value={g}>
+                      {GENDER_LABEL[g]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                ช่วงวัย
+                <select value={draft.character.age} onChange={(e) => patchDraft({ character: { ...(draft.character as Extract<Character, { type: "thai_person" }>), age: e.target.value as (typeof AGES)[number] } })}>
+                  {AGES.map((a) => (
+                    <option key={a} value={a}>
+                      {AGE_LABEL[a]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          )}
+          {draft.character.type === "animal_3d" && (
+            <label className="field">
+              ชนิดสัตว์
+              <select value={draft.character.kind} onChange={(e) => patchDraft({ character: { type: "animal_3d", kind: e.target.value as AnimalKind } })}>
+                {ANIMAL_KINDS.map((k) => (
+                  <option key={k} value={k}>
+                    {ANIMAL_LABEL[k]}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <label className="field">
+            คำต้องห้าม (หนึ่งคำต่อบรรทัด)
+            <textarea rows={4} value={bannedText} onChange={(e) => setBannedText(e.target.value)} />
+          </label>
+          <fieldset className="pron">
+            <legend>คำอ่าน (คำเขียน = คำอ่าน)</legend>
+            {draft.pronunciations.map((p, i) => (
+              <div className="row" key={i}>
+                <input aria-label={`คำเขียน ${i + 1}`} value={p.written} onChange={(e) => setPron(i, { written: e.target.value })} />
+                <span aria-hidden="true">=</span>
+                <input aria-label={`คำอ่าน ${i + 1}`} value={p.spoken} onChange={(e) => setPron(i, { spoken: e.target.value })} />
+                <button className="btn btn-sm btn-danger" aria-label={`ลบคำอ่าน ${i + 1}`} onClick={() => patchDraft({ pronunciations: draft.pronunciations.filter((_, j) => j !== i) })}>
+                  ลบ
+                </button>
+              </div>
+            ))}
+            <button className="btn btn-sm" onClick={() => patchDraft({ pronunciations: [...draft.pronunciations, { written: "", spoken: "" }] })}>
+              เพิ่มคำอ่าน
+            </button>
+          </fieldset>
+          <div className="row">
+            <button className="btn btn-primary btn-sm" onClick={() => void saveStyle()}>
+              บันทึกสไตล์
+            </button>
+          </div>
+          <p role="status" className="status-line">
+            {styleStatus}
+          </p>
         </section>
       )}
 
@@ -463,6 +733,23 @@ export function App() {
       <p role="status" className="status-line">
         {refreshing ? "กำลังโหลดหน้าใหม่…" : ""}
       </p>
+      {rows.length > 0 && (
+        <div className="row">
+          <button className="btn btn-sm" onClick={() => setSelected(rows.map((r) => r.product.id))}>
+            เลือกทั้งหมดในมุมมองนี้
+          </button>
+          <button
+            className="btn btn-sm"
+            disabled={sel.length === 0}
+            onClick={() => {
+              dropTweaks(selected);
+              setSelected([]);
+            }}
+          >
+            ล้างที่เลือก
+          </button>
+        </div>
+      )}
       <p className="hint">เปิดหน้าข้อเสนอผลิตภัณฑ์ แล้วเลื่อนหรือเปลี่ยนหมวด ระบบจะเก็บสินค้าที่หน้านั้นโหลดมาให้เอง (แม้ปิดแผงนี้)</p>
       {hasTab === false && (
         <div className="banner banner-error" role="alert">
@@ -487,6 +774,7 @@ export function App() {
           {rows.map((r, i) => (
             <li key={r.product.id} className="card">
               <div className="card-top">
+                <input type="checkbox" className="pick" aria-label={`เลือก ${r.product.title}`} checked={selected.includes(r.product.id)} onChange={() => toggle(r.product.id)} />
                 <div className="thumb">
                   {r.product.images[0] && isShopeeImageUrl(r.product.images[0]) && <img src={r.product.images[0]} alt="" />}
                   <span className="rank num">{i + 1}</span>
@@ -526,9 +814,17 @@ export function App() {
                 )}
               </dl>
               <p className="reason">{r.reason}</p>
-              <button className="btn btn-primary" disabled={!clips || !orReady || clips.isBusy(r.product.id)} onClick={() => openDialog(r.product)}>
-                สร้างคลิป
-              </button>
+              <div className="row card-actions">
+                <button className="btn btn-primary" disabled={!clips || !orReady || clips.isBusy(r.product.id)} onClick={() => openDialog(r.product)}>
+                  สร้างคลิป
+                </button>
+                {selected.includes(r.product.id) && (
+                  <button className="btn btn-sm" onClick={() => openTweak(r.product)}>
+                    ปรับสไตล์
+                  </button>
+                )}
+                {tweaks[r.product.id] && <span className="badge">ปรับเอง</span>}
+              </div>
               {clips?.views.get(r.product.id) && <ClipResultView c={clips} productId={r.product.id} link={r.product.affiliateLink} />}
             </li>
           ))}
@@ -537,6 +833,66 @@ export function App() {
       <p role="status" className="status-line">
         {clips?.notice ?? ""}
       </p>
+      {clips && q && (sel.length > 0 || q.running || q.pending > 0 || q.total > 0) && (
+        <section className="queue-bar" aria-label="คิวสร้างคลิป">
+          {q.running ? (
+            <>
+              <p role="status" className="num">
+                คลิป {q.k}/{q.total} · สำเร็จ {q.ok} · ล้ม {q.failed}
+                {q.skipped.length > 0 ? ` · ข้าม ${q.skipped.length}` : ""}
+              </p>
+              <button className="btn btn-sm" disabled={q.stopping} onClick={() => clips.stopQueue()}>
+                {q.stopping ? "กำลังหยุด (คลิปที่ทำอยู่จะจบก่อน)" : "หยุดคิว"}
+              </button>
+            </>
+          ) : q.pending > 0 ? (
+            <>
+              <p role="status" className="num">
+                {q.stopReason ? `${q.stopReason} · ` : ""}คิวค้าง {q.pending} คลิป{q.lengths ? ` · ความยาว ${q.lengths}` : ""}
+              </p>
+              <div className="row">
+                <button className="btn btn-primary btn-sm" disabled={clips.resuming} onClick={() => void clips.resumeQueue()}>
+                  ทำต่อ
+                </button>
+                <button className="btn btn-sm" onClick={() => void clips.clearQueue()}>
+                  ล้างคิว
+                </button>
+              </div>
+            </>
+          ) : sel.length > 0 ? (
+            <>
+              <p className="num">เลือก {sel.length} สินค้า · {summaryOf(defaults)}</p>
+              <p className="note">กดเริ่มสร้าง = ยืนยันสร้างทุกคลิปในรอบนี้ (เสียเงินตามจริง) ทำทีละคลิป</p>
+              {lenBad && <p className="note">ความยาวที่เลือกโมเดลนี้ไม่รองรับ</p>}
+              {defaultsNote && <p className="note">{defaultsNote}</p>}
+              <button className="btn btn-primary" disabled={!orReady || lenBad || clips.resuming || !defaultsLoaded} onClick={startQueue}>
+                เริ่มสร้าง {sel.length} คลิป
+              </button>
+            </>
+          ) : (
+            <div className="row">
+              <p role="status" className="num">
+                {q.stopReason ? `${q.stopReason} · ` : ""}คิวเสร็จ · สำเร็จ {q.ok} · ล้ม {q.failed}
+                {q.skipped.length > 0 ? ` · ข้าม ${q.skipped.length}` : ""}
+              </p>
+              <button className="btn btn-sm" onClick={() => clips.dismissQueueSummary()}>
+                ปิด
+              </button>
+            </div>
+          )}
+          <div aria-live="polite">
+            {q.skipped.length > 0 && (
+              <ul className="skips">
+                {q.skipped.map((s) => (
+                  <li key={s.productId}>
+                    ข้าม {titleOf(s.productId)}: {s.reason}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </section>
+      )}
       {clips && <p className="footer-cost num">ค่าใช้จ่ายรวมโดยประมาณ {fmtUsd(clips.totalCostUsd())}</p>}
       {confirmClear && (
         <div className="scrim">
@@ -570,6 +926,7 @@ export function App() {
                 ))}
               </select>
             </label>
+            <p className="note">{summaryOf({ ...defaults, ...tweaks[dialog.product.id], seconds: dialog.seconds })}</p>
             <div className="banner banner-warn" role="alert">
               <Icon name="alert" />
               <p>{confirmText(est)}</p>
@@ -584,10 +941,54 @@ export function App() {
                 onClick={() => {
                   const d = dialog;
                   setDialog(null);
-                  void clips?.confirm(d.product, d.seconds);
+                  void clips?.confirm(d.product, d.seconds, resolveStyle(defaults, tweaks[d.product.id], Math.random));
                 }}
               >
                 ยืนยันและเริ่มสร้าง (เสียเงินตามจริง)
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {tweakDlg && (
+        <div className="scrim">
+          <div className="dialog" role="dialog" aria-modal="true" aria-label="ปรับสไตล์สินค้า" tabIndex={-1} ref={dialogRef} onKeyDown={onDialogKey}>
+            <p className="dialog-title">{tweakDlg.product.title}</p>
+            {(
+              [
+                ["scene", "ฉาก", SCENES],
+                ["tone", "โทนการพูด", TONES],
+                ["text", "ตัวหนังสือบนคลิป", TEXT_STYLES],
+              ] as const
+            ).map(([key, label, list]) => (
+              <label className="field" key={key}>
+                {label}
+                <select value={tweakDlg.value[key] ?? ""} onChange={(e) => setTweakDlg({ ...tweakDlg, value: { ...tweakDlg.value, [key]: e.target.value || undefined } })}>
+                  <Choices list={list} blank={`ใช้ค่าเริ่มต้น (${labelOf(list, defaults[key])})`} />
+                </select>
+              </label>
+            ))}
+            <label className="field">
+              ความยาว
+              <select value={tweakDlg.value.seconds ?? ""} onChange={(e) => setTweakDlg({ ...tweakDlg, value: { ...tweakDlg.value, seconds: e.target.value ? Number(e.target.value) : undefined } })}>
+                <option value="">ใช้ค่าเริ่มต้น ({defaults.seconds} วินาที)</option>
+                {(provider === "openrouter" ? orDurations : CLIP_LENGTHS).map((n) => (
+                  <option key={n} value={n}>
+                    {n} วินาที
+                  </option>
+                ))}
+              </select>
+            </label>
+            <p className="note">ตัวละครปรับรายสินค้าไม่ได้ (ใช้ตัวเดียวกันทั้งรอบ)</p>
+            <div className="dialog-actions">
+              <button className="btn" onClick={() => setTweakDlg(null)}>
+                ยกเลิก
+              </button>
+              <button className="btn" onClick={() => setTweakDlg({ ...tweakDlg, value: {} })}>
+                ใช้ค่าเริ่มต้นทั้งหมด
+              </button>
+              <button className="btn btn-primary" onClick={saveTweak}>
+                ตกลง
               </button>
             </div>
           </div>
@@ -626,7 +1027,7 @@ function ClipResultView({ c, productId, link }: { c: ClipController; productId: 
       )}
       {v.blobUrl && link && <p className="link">ลิงก์แอฟฟิลิเอต: {link}</p>}
       <div className="row">
-        {v.phase === "paused" && !c.resuming && (
+        {v.phase === "paused" && !c.resuming && !c.queueRunning && (
           <button className="btn btn-primary btn-sm" onClick={() => void c.resume()}>
             ทำต่อ
           </button>

@@ -14,6 +14,7 @@ import {
   type Character,
   type ClipDefaults,
   type Pronunciation,
+  type StyleOverride,
 } from "./style/catalog";
 
 export const GEMINI_KEY_FIELD = "geminiKey";
@@ -73,6 +74,17 @@ function cleanCharacter(v: unknown): Character {
   if (isObj(v) && v.type === "thai_person") return { type: "thai_person", gender: oneOf(v.gender, GENDERS, "female"), age: oneOf(v.age, AGES, "20s") };
   if (isObj(v) && v.type === "animal_3d") return { type: "animal_3d", kind: oneOf(v.kind, ANIMAL_KINDS, "bear") };
   return { type: "none" };
+}
+
+const idOf = <T extends string>(v: unknown, ok: readonly T[]): T | undefined => (ok.includes(v as T) ? (v as T) : undefined);
+
+/** A stored per-product override is untrusted: only valid choices (a real id or "random") are kept; anything else means "use the default". */
+export function cleanStyleOverride(v: unknown): StyleOverride {
+  const o = isObj(v) ? v : {};
+  const scene = idOf(o.scene, [...SCENES.map((s) => s.id), RANDOM]);
+  const tone = idOf(o.tone, [...TONES.map((t) => t.id), RANDOM]);
+  const text = idOf(o.text, [...TEXT_STYLES.map((t) => t.id), RANDOM]);
+  return { ...(scene ? { scene } : {}), ...(tone ? { tone } : {}), ...(text ? { text } : {}) };
 }
 
 /** Stored JSON is untrusted: every field falls back to its default when missing or invalid. */

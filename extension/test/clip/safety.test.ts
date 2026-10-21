@@ -159,6 +159,7 @@ describe("cross-window lock", () => {
     // The refused panel keeps its own row untouched (none here) and only shows a notice.
     const refused = [a, b].find((c) => c !== done[0])!;
     expect(refused.views.has("shopee:1")).toBe(false);
-    expect(refused.notice).toBe("มีงานของสินค้านี้ค้างอยู่");
+    // The window-wide clip lock now refuses it before the per-item lock is reached.
+    expect(refused.notice).toBe("มีคลิปหรือคิวกำลังทำงานในหน้าต่างอื่น");
   });
 });

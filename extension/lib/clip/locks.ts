@@ -23,3 +23,5 @@ export async function tryLock<T>(name: string, fn: () => Promise<T>): Promise<Lo
 
 export const itemLock = (itemId: string) => `affirun-job-${itemId}`;
 export const RESUME_LOCK = "affirun-resume";
+/** Held for a whole queue run and for a dialog clip: across windows, only one clip is being made at a time. */
+export const QUEUE_LOCK = "affirun-queue";

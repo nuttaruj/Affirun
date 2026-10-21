@@ -1,7 +1,12 @@
-import { getJob, getVideo, listJobs, markClipped, putJob, putVideo } from "../../lib/db";
+import { getJob, getVideo, listJobs, listProducts, markClipped, putJob, putVideo } from "../../lib/db";
 import type { OverlayRenderer } from "../../lib/overlay/render";
 import { estimate, type Estimate } from "../../lib/clip/cost";
 import { isClipJob, type ClipJob, type JobState, type ClipProgress, type ClipResult } from "../../lib/clip/job";
+import { QUEUE_LOCK, tryLock } from "../../lib/clip/locks";
+import { QUOTA_FAILURE_RE } from "../../lib/plan/retry";
+import { createQueue, type ClipQueue, type QueueArea, type QueueItem } from "../../lib/clip/queue";
+import type { ClipDefaults, ResolvedStyle } from "../../lib/style/catalog";
+import { resolveStyle } from "../../lib/style/resolve";
 import { ClipRefusedError, recoverJobs as engineRecover, resumeJobs as engineResume, runClip as engineRun, type ClipDeps } from "../../lib/clip/run";
 import type { Product } from "../../lib/research/shopee";
 
@@ -40,6 +45,10 @@ export interface ClipEnv {
   engine?: Partial<ClipDeps>;
   /** Burns the text into a finished clip; tests inject a fake (jsdom has no WebCodecs). Default: the mediabunny renderer, loaded on first use. */
   renderOverlay?: OverlayRenderer;
+  /** Where the unfinished queue is kept (chrome.storage.local in the panel). Without it there is no queue. */
+  queueArea?: QueueArea;
+  /** Draws every "random" style choice; tests inject a fixed one. Default Math.random. */
+  rng?: () => number;
   download: (opts: { url: string; filename: string; conflictAction?: "uniquify"; saveAs?: boolean }) => Promise<unknown>;
   createObjectURL?: (b: Blob) => string;
   revokeObjectURL?: (u: string) => void;
@@ -58,6 +67,33 @@ export const OVERLAY_FAILED_TEXT = "ใส่ตัวหนังสือไ�
 
 /** Id of the clip-with-text record of a job. */
 export const overlayVideoId = (jobId: string) => `${jobId}:overlay`;
+
+export const SKIP_OPEN_JOB_TEXT = "มีคลิปค้างอยู่";
+export const SKIP_NO_PRODUCT_TEXT = "ไม่พบสินค้า";
+export const LOCKED_TEXT = "คิวกำลังทำงานในหน้าต่างอื่น";
+/** A paused job whose reason says the provider answered 429 / quota used up. */
+const QUOTA_PAUSED = /\(429\)|RESOURCE_EXHAUSTED/;
+/** A planner-stage failure that says the quota is used up: the text `plannerFailureText` writes for a quota-exhausted 429. */
+const QUOTA_TEXT = QUOTA_FAILURE_RE;
+
+export interface QueueView {
+  /** A round is being worked through. */
+  running: boolean;
+  /** "หยุดคิว" was pressed: the current clip finishes, no new one starts. */
+  stopping: boolean;
+  total: number;
+  /** 1-based position of the clip being made (or the last one made). */
+  k: number;
+  ok: number;
+  failed: number;
+  skipped: { productId: string; reason: string }[];
+  /** Items still stored and not started. */
+  pending: number;
+  /** Lengths of the stored items, e.g. "10 วินาที × 2"; no money. */
+  lengths: string;
+  /** Why the round paused by itself ("" when it did not). */
+  stopReason: string;
+}
 
 export const NEEDS_RECONCILE_TEXT = "ส่งคำขอแล้วแต่ไม่รู้ผล — ตรวจในหน้า provider ก่อน; ระบบจะไม่ส่งซ้ำเอง";
 
@@ -92,6 +128,12 @@ export function createClipController(env: ClipEnv) {
   let resuming = false;
   let mounted = false;
   let disposed = false;
+  const queue: ClipQueue | null = env.queueArea ? createQueue(env.queueArea) : null;
+  const rng = env.rng ?? Math.random;
+  /** True from a user click on start / resume until the last clip of the round has settled (overlay included). */
+  let queueRunning = false;
+  let qp = { total: 0, k: 0, ok: 0, failed: 0, skipped: [] as { productId: string; reason: string }[] };
+  let stopReason = "";
 
   const set = (v: ClipView) => {
     views.set(v.productId, v);
@@ -223,16 +265,262 @@ export function createClipController(env: ClipEnv) {
     return byJob;
   }
 
+  /** This product has a clip in flight or unfinished, or a resume is running. The queue's own loop asks this one. */
+  const busyFor = (productId: string): boolean => {
+    if (resuming || running.has(productId)) return true;
+    const v = views.get(productId);
+    return v !== undefined && (v.phase === "running" || v.phase === "resuming" || v.phase === "paused" || v.phase === "needs_reconcile");
+  };
+
+  /**
+   * One clip, start to settle (overlay included). `confirm: true` is passed here and only here, and every caller is a user click:
+   * the dialog's confirm button, or the queue's start / resume button.
+   */
+  async function runOne(product: Product, seconds: number, style: ResolvedStyle | undefined): Promise<"done" | "failed" | "skipped"> {
+    running.add(product.id);
+    notice = "";
+    const prev = views.get(product.id);
+    set({ productId: product.id, itemId: product.itemId, phase: "running", message: "กำลังเริ่ม", costUsd: 0 });
+    try {
+      const r = await runClip(product, { seconds, confirm: true, ...(style ? { style } : {}) }, await deps({ onProgress: progressFor(product.id, product.itemId, "running") }));
+      dropUrl(prev);
+      await settle(product.id, product.itemId, r);
+      return views.get(product.id)?.phase === "done" ? "done" : "failed";
+    } catch (e) {
+      if (e instanceof ClipRefusedError && (e.code === "busy" || e.code === "unfinished")) {
+        // Nothing was started: the existing row (and its Blob URL) stays exactly as it was.
+        if (prev) views.set(product.id, prev);
+        else views.delete(product.id);
+        notice = "มีงานของสินค้านี้ค้างอยู่";
+        return "skipped";
+      }
+      dropUrl(prev);
+      const message =
+        e instanceof ClipRefusedError
+          ? e.code === "no_key"
+            ? provider === "openrouter" ? "ยังไม่ได้ตั้ง OpenRouter API key" : "ยังไม่ได้ตั้ง Gemini API key"
+            : e.code === "bad_length"
+              ? provider === "openrouter" ? "โมเดลนี้ไม่รองรับความยาวที่เลือก" : "ความยาวไม่ถูกต้อง (1-40 วินาที)"
+              : e.code === "bad_model"
+                ? "โมเดลวิดีโอที่เลือกใช้ไม่ได้ (ต้องรองรับเสียงและมีราคา) เลือกใหม่ในตั้งค่า"
+                : e.code === "busy"
+                  ? "สินค้านี้กำลังสร้างคลิปอยู่ในหน้าต่างอื่น"
+                  : e.code === "unfinished"
+                    ? "สินค้านี้มีคลิปที่ยังทำไม่เสร็จ กด ทำต่อ หรือลบก่อนสร้างใหม่"
+                    : "ยังไม่ได้ยืนยัน"
+          : e instanceof Error
+            ? `เริ่มไม่สำเร็จ: ${e.message}`
+            : "เริ่มไม่สำเร็จ";
+      // Money may have been spent before the throw: read the saved job back into the ledger.
+      const jobId = views.get(product.id)?.jobId;
+      let spent = 0;
+      if (jobId) {
+        try {
+          const j = await getJob(env.db, jobId);
+          if (j && isClipJob(j)) {
+            spent = j.costUsd;
+            costs.set(jobId, spent);
+          }
+        } catch {
+          // best effort
+        }
+      }
+      set({ productId: product.id, itemId: product.itemId, ...(jobId ? { jobId } : {}), phase: "failed", message, costUsd: spent });
+      return "failed";
+    } finally {
+      running.delete(product.id);
+      env.onChange();
+    }
+  }
+
+  /**
+   * Works through the stored queue, strictly one clip at a time: the next one starts only after the last has settled.
+   * Runs only inside a user click (start or resume). A failed clip or a skipped product never stops the round.
+   */
+  async function drive(begin: () => Promise<number | false>, restored: boolean, onStarted?: () => void): Promise<boolean> {
+    queueRunning = true;
+    stopReason = "";
+    qp = { total: 0, k: 0, ok: 0, failed: 0, skipped: [] };
+    let started = false;
+    env.onChange();
+    try {
+      // One lock for the whole run, shared by every window (and by a dialog clip): never two clips at once, anywhere.
+      // Nothing is disabled on a refusal: the notice says why, and a later click works as soon as the lock is free.
+      const held = await tryLock(QUEUE_LOCK, async () => {
+        const total = await begin();
+        if (total === false || !queue) return;
+        started = true;
+        onStarted?.();
+        qp.total = total;
+        env.onChange();
+        const products = new Map((await listProducts(env.db)).map((p) => [p.id, p]));
+        // A restored queue drops products that no longer exist; a fresh round lists them as skipped.
+        const known = restored ? new Set(products.keys()) : undefined;
+        for (;;) {
+          if (disposed) break;
+          // Storage is read again for every item: a stale copy never decides what runs.
+          const n = await queue.next(known);
+          if (!n) break;
+          qp.k = Math.min(qp.total, qp.ok + qp.failed + qp.skipped.length + 1);
+          env.onChange();
+          const id = n.item.productId;
+          const product = products.get(id);
+          if (!product) {
+            qp.skipped.push({ productId: id, reason: SKIP_NO_PRODUCT_TEXT });
+            continue;
+          }
+          if (busyFor(id)) {
+            qp.skipped.push({ productId: id, reason: SKIP_OPEN_JOB_TEXT });
+            continue;
+          }
+          const style = resolveStyle(n.defaults, n.item.override, rng);
+          // Stop may have been pressed while the item was being taken: nothing is sent, the item goes back.
+          if (queue.stopped) {
+            await queue.putBack(n.item, n.defaults);
+            break;
+          }
+          const out = await runOne(product, n.item.seconds ?? n.defaults.seconds, style);
+          if (out === "done") qp.ok++;
+          else if (out === "skipped") qp.skipped.push({ productId: id, reason: SKIP_OPEN_JOB_TEXT });
+          else {
+            qp.failed++;
+            const v = views.get(id);
+            if ((v?.phase === "paused" && QUOTA_PAUSED.test(v.reason ?? "")) || (v?.phase === "failed" && QUOTA_TEXT.test(v.reason ?? ""))) {
+              // A quota or rate limit would hit every next clip too: the round pauses, the rest stays stored.
+              stopReason = `หยุดคิว: ${provider === "openrouter" ? "OpenRouter" : "Gemini"} จำกัดโควตา`;
+              queue.stop();
+              break;
+            }
+          }
+        }
+      });
+      if (!held.ran) notice = LOCKED_TEXT;
+    } catch {
+      // A storage failure ends the round; what is still stored is shown as pending and never starts by itself.
+    } finally {
+      queueRunning = false;
+      env.onChange();
+    }
+    return started;
+  }
+
+  /** Ids of the products that still exist, or undefined when they cannot be read. */
+  async function knownProducts(): Promise<Set<string> | undefined> {
+    try {
+      return new Set((await listProducts(env.db)).map((p) => p.id));
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Re-reads the stored queue. Items whose product is gone are removed from storage too (under the lock: `locked` says the caller holds it;
+   * otherwise it is taken if free, and the pruning is left for later if another window holds it).
+   */
+  async function loadQueue(locked: boolean): Promise<void> {
+    if (!queue) return;
+    const known = await knownProducts();
+    if (known) {
+      if (locked) await queue.prune(known);
+      else await tryLock(QUEUE_LOCK, () => queue.prune(known));
+    }
+    await queue.load(known);
+  }
+
+  /** "10 วินาที × 2 · 20 วินาที × 1": what the waiting queue would make, without any money figure. */
+  function lengthsText(): string {
+    const d = queue?.roundDefaults();
+    if (!queue || !d) return "";
+    const by = new Map<number, number>();
+    for (const i of queue.pending()) by.set(i.seconds ?? d.seconds, (by.get(i.seconds ?? d.seconds) ?? 0) + 1);
+    return [...by].sort((a, b) => a[0] - b[0]).map(([s, n]) => `${s} วินาที × ${n}`).join(" · ");
+  }
+
   return {
     views,
     get notice() {
       return notice;
     },
-    /** Button state: any running, resuming or unfinished clip of this product, or any resume at all, blocks a new send. */
+    /** Button state: any running, resuming or unfinished clip of this product, a resume, or a running queue (one clip at a time) blocks a new send. */
     isBusy(productId: string): boolean {
-      if (resuming || running.has(productId)) return true;
-      const v = views.get(productId);
-      return v !== undefined && (v.phase === "running" || v.phase === "resuming" || v.phase === "paused" || v.phase === "needs_reconcile");
+      return queueRunning || busyFor(productId);
+    },
+    get queueRunning() {
+      return queueRunning;
+    },
+    get queue(): QueueView {
+      return {
+        running: queueRunning,
+        stopping: queueRunning && (queue?.stopped ?? false),
+        ...qp,
+        pending: queue?.pending().length ?? 0,
+        lengths: lengthsText(),
+        stopReason,
+      };
+    },
+
+    /**
+     * User pressed "เริ่มสร้าง N คลิป": the click confirms the whole round. Ignored while anything runs in this window.
+     * Another window holding the queue lock, or a stored queue that is still waiting, refuses it (the stored queue is never overwritten;
+     * a stored queue whose products are all gone counts as empty). `onStarted` runs once the round is accepted. Returns whether it was.
+     */
+    async startQueue(items: QueueItem[], defaults: ClipDefaults, onStarted?: () => void): Promise<boolean> {
+      if (!queue || queueRunning || resuming || running.size > 0 || items.length === 0) return false;
+      notice = "";
+      return drive(async () => {
+        if (!(await queue.start(items, defaults, await knownProducts()))) {
+          notice = "มีคิวค้างอยู่ กด ทำต่อ หรือ ล้างคิว ก่อน";
+          await loadQueue(true);
+          return false;
+        }
+        return queue.pending().length;
+      }, false, onStarted);
+    },
+    /** User pressed "ทำต่อ" on the waiting queue. What runs is whatever storage holds once the lock is taken. */
+    async resumeQueue(): Promise<void> {
+      if (!queue || queueRunning || resuming || running.size > 0) return;
+      notice = "";
+      await drive(async () => {
+        await loadQueue(true);
+        queue.resume();
+        const n = queue.pending().length;
+        return n > 0 ? n : false;
+      }, true);
+    },
+    /** A storage change elsewhere: re-read the queue (and prune items whose product is gone, if the lock is free). */
+    async refreshQueue(): Promise<void> {
+      if (!queue || queueRunning || running.size > 0 || disposed) return;
+      try {
+        await loadQueue(false);
+      } catch {
+        // keep the view as it was
+      }
+      env.onChange();
+    },
+    /** Hides the finished-round summary. */
+    dismissQueueSummary(): void {
+      if (queueRunning) return;
+      qp = { total: 0, k: 0, ok: 0, failed: 0, skipped: [] };
+      stopReason = "";
+      env.onChange();
+    },
+    /** "หยุดคิว": nothing new starts; the clip being made finishes. What is left stays stored. */
+    stopQueue(): void {
+      if (!queue || !queueRunning) return;
+      queue.stop();
+      env.onChange();
+    },
+    /** "ล้างคิว": forget what is not started. Clips already made or in flight are untouched. */
+    async clearQueue(): Promise<void> {
+      if (!queue || queueRunning || running.size > 0) return;
+      const r = await tryLock(QUEUE_LOCK, () => queue.clear());
+      if (r.ran) {
+        qp = { total: 0, k: 0, ok: 0, failed: 0, skipped: [] };
+        stopReason = "";
+      } else {
+        notice = LOCKED_TEXT;
+      }
+      env.onChange();
     },
     get resuming() {
       return resuming;
@@ -247,7 +535,17 @@ export function createClipController(env: ClipEnv) {
       mounted = true;
       resuming = true;
       env.onChange();
+      // Overlay retries wait until paid in-flight jobs have been resumed: paid work is never delayed behind a render.
+      const overlayRetries: { productId: string; itemId: string; jobId: string; blob: Blob }[] = [];
       try {
+        // A queue left by a closed panel is only shown (pending); it starts on the user's "ทำต่อ" click.
+        if (queue && !queueRunning) {
+          try {
+            await loadQueue(false);
+          } catch {
+            // An unreadable queue is shown as empty; nothing starts.
+          }
+        }
         const jobs = await loadSaved();
         const byProduct = new Map<string, ClipJob>();
         for (const j of [...jobs.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt))) byProduct.set(j.productId, j);
@@ -262,11 +560,8 @@ export function createClipController(env: ClipEnv) {
             const vid = (j.overlayVideoId ? await getVideo(env.db, j.overlayVideoId) : undefined) ?? (await getVideo(env.db, j.id));
             if (vid && !disposed) {
               set({ ...base, phase: "done", message: STATE_TEXT.done!, blobUrl: mkUrl(vid.blob), caption: j.plan?.postCaption, hashtags: j.plan?.hashtags, ...(j.reason ? { reason: j.reason } : {}) });
-              // A render cut short by a closed panel left a raw clip, no text and no download: try once more, then download whichever clip we end up with.
-              if (!j.downloadedAt && !j.overlayVideoId && j.style && j.style.text !== "none" && j.plan?.overlay) {
-                await addOverlay(j.productId, j.itemId, j.id, vid.blob);
-                await autoDownload(j.productId, j.itemId, j.id);
-              }
+              // A render cut short by a closed panel left a raw clip, no text and no download: try once more (below, after the resume), then download whichever clip we end up with.
+              if (!j.downloadedAt && !j.overlayVideoId && j.style && j.style.text !== "none" && j.plan?.overlay) overlayRetries.push({ productId: j.productId, itemId: j.itemId, jobId: j.id, blob: vid.blob });
             }
           }
         }
@@ -294,6 +589,11 @@ export function createClipController(env: ClipEnv) {
         for (const v of views.values()) {
           if (v.phase === "resuming") set({ ...v, phase: "paused", message: STATE_TEXT.generating!, reason: "ยังทำต่อไม่ได้ในตอนนี้ กด ทำต่อ เพื่อลองอีกครั้ง" });
         }
+        for (const o of overlayRetries) {
+          if (disposed) break;
+          await addOverlay(o.productId, o.itemId, o.jobId, o.blob);
+          await autoDownload(o.productId, o.itemId, o.jobId);
+        }
       } catch {
         // Unlock below; unfinished jobs stay saved and the next panel start resumes them.
       } finally {
@@ -304,7 +604,7 @@ export function createClipController(env: ClipEnv) {
 
     /** User pressed "ทำต่อ" on a paused clip. Same lock as mount. */
     async resume(): Promise<void> {
-      if (resuming || running.size > 0) return;
+      if (resuming || running.size > 0 || queueRunning) return;
       // mount() makes a fresh Blob URL for every saved clip: free the old ones first.
       for (const v of views.values()) {
         if (v.blobUrl) {
@@ -317,59 +617,16 @@ export function createClipController(env: ClipEnv) {
     },
 
     /**
-     * Called only by the dialog's confirm button: this is the one place that passes `confirm: true`.
-     * A second call for a busy item is ignored.
+     * Called by the dialog's confirm button (and, via runOne, by the queue's start / resume click): the only places that pass `confirm: true`.
+     * A second call for a busy item, or any call while a queue runs, is ignored. `style` is already resolved by the caller.
      */
-    async confirm(product: Product, seconds: number): Promise<void> {
+    async confirm(product: Product, seconds: number, style?: ResolvedStyle): Promise<void> {
       if (this.isBusy(product.id)) return;
+      // Held first so a double click cannot pass the check twice; the queue lock keeps the dialog clip and any queue (any window) apart.
       running.add(product.id);
-      notice = "";
-      const prev = views.get(product.id);
-      set({ productId: product.id, itemId: product.itemId, phase: "running", message: "กำลังเริ่ม", costUsd: 0 });
       try {
-        const r = await runClip(product, { seconds, confirm: true }, await deps({ onProgress: progressFor(product.id, product.itemId, "running") }));
-        dropUrl(prev);
-        await settle(product.id, product.itemId, r);
-      } catch (e) {
-        if (e instanceof ClipRefusedError && (e.code === "busy" || e.code === "unfinished")) {
-          // Nothing was started: the existing row (and its Blob URL) stays exactly as it was.
-          if (prev) views.set(product.id, prev);
-          else views.delete(product.id);
-          notice = "มีงานของสินค้านี้ค้างอยู่";
-          return;
-        }
-        dropUrl(prev);
-        const message =
-          e instanceof ClipRefusedError
-            ? e.code === "no_key"
-              ? provider === "openrouter" ? "ยังไม่ได้ตั้ง OpenRouter API key" : "ยังไม่ได้ตั้ง Gemini API key"
-              : e.code === "bad_length"
-                ? provider === "openrouter" ? "โมเดลนี้ไม่รองรับความยาวที่เลือก" : "ความยาวไม่ถูกต้อง (1-40 วินาที)"
-                : e.code === "bad_model"
-                  ? "โมเดลวิดีโอที่เลือกใช้ไม่ได้ (ต้องรองรับเสียงและมีราคา) เลือกใหม่ในตั้งค่า"
-                  : e.code === "busy"
-                    ? "สินค้านี้กำลังสร้างคลิปอยู่ในหน้าต่างอื่น"
-                    : e.code === "unfinished"
-                      ? "สินค้านี้มีคลิปที่ยังทำไม่เสร็จ กด ทำต่อ หรือลบก่อนสร้างใหม่"
-                      : "ยังไม่ได้ยืนยัน"
-            : e instanceof Error
-              ? `เริ่มไม่สำเร็จ: ${e.message}`
-              : "เริ่มไม่สำเร็จ";
-        // Money may have been spent before the throw: read the saved job back into the ledger.
-        const jobId = views.get(product.id)?.jobId;
-        let spent = 0;
-        if (jobId) {
-          try {
-            const j = await getJob(env.db, jobId);
-            if (j && isClipJob(j)) {
-              spent = j.costUsd;
-              costs.set(jobId, spent);
-            }
-          } catch {
-            // best effort
-          }
-        }
-        set({ productId: product.id, itemId: product.itemId, ...(jobId ? { jobId } : {}), phase: "failed", message, costUsd: spent });
+        const held = await tryLock(QUEUE_LOCK, () => runOne(product, seconds, style));
+        if (!held.ran) notice = "มีคลิปหรือคิวกำลังทำงานในหน้าต่างอื่น";
       } finally {
         running.delete(product.id);
         env.onChange();

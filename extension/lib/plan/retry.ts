@@ -46,6 +46,9 @@ export async function withPlannerRetry<T>(call: () => Promise<T>, o: RetryOption
   }
 }
 
+/** Matches the text `plannerFailureText` gives for a quota-exhausted 429. */
+export const QUOTA_FAILURE_RE = /โควตา .+ เต็ม \(429\)/;
+
 /** Thai text for a planner transport failure; the provider's raw body is never included. Undefined for any other error. */
 export function plannerFailureText(e: unknown, provider: string): string | undefined {
   if (isQuotaExhausted(e)) return `โควตา ${provider} เต็ม (429) ลองใหม่ภายหลังหรือเช็ค billing`;
