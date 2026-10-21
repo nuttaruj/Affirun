@@ -2,11 +2,12 @@ import { IDBFactory } from "fake-indexeddb";
 import { describe, expect, it, vi } from "vitest";
 import { listProducts, openDb, upsertProducts } from "../lib/db";
 import { select } from "../lib/research/score";
-import { createCaptureHandler, getBatch, refreshTab, syncPanelForTab, viewCandidates, type KeyValueStore } from "../lib/sink";
+import { createCaptureHandler, getBatch, refreshTab, syncPanelForTab, viewCandidates, wirePanel, type KeyValueStore } from "../lib/sink";
 import { NOW } from "./clock";
 import fixture from "./fixtures/shopee-product-list.json" with { type: "json" };
 
 const list = fixture.data.list;
+const EXPECTED_PAGE = 3;
 const memStore = (): KeyValueStore => {
   const m: Record<string, unknown> = {};
   return { get: async () => ({ ...m }), set: async (i) => void Object.assign(m, i) };
@@ -55,8 +56,13 @@ describe("page view", () => {
     const all = await listProducts(db);
     const b1 = await getBatch(store, 1);
     const page = select(viewCandidates(all, "page", b1), { perShop: Infinity });
-    expect(page.length).toBeLessThanOrEqual(3);
-    expect(page.every((r) => b1!.itemIds.includes(r.product.id))).toBe(true);
+    expect(b1!.itemIds).toEqual(list.slice(0, 3).map((i) => `shopee:${i.item_id}`));
+    expect(page.length).toBeGreaterThan(0);
+    expect(page.length).toBe(EXPECTED_PAGE);
+    expect(new Set(page.map((r) => r.product.id))).toEqual(new Set(b1!.itemIds.filter((id) => page.some((r) => r.product.id === id))));
+    // products only seen in the first (replaced) batch or on another tab are not on this page
+    const stale = list.slice(3).map((i) => `shopee:${i.item_id}`);
+    expect(page.some((r) => stale.includes(r.product.id))).toBe(false);
     expect(page.map((r) => r.score)).toEqual([...page.map((r) => r.score)].sort((a, b) => b - a));
     expect(viewCandidates(all, "all", b1)).toHaveLength(all.length);
     expect(viewCandidates(all, "page", null)).toEqual([]);
@@ -73,5 +79,72 @@ describe("page view", () => {
   it("drops a capture with no tab id", async () => {
     const handle = createCaptureHandler({ selfId: "me", save: vi.fn(), notify: vi.fn(), store: memStore() });
     expect(await handle({ type: "capture", items: list }, { id: "me", tab: { url: "https://affiliate.shopee.co.th/x" } })).toBe(false);
+  });
+});
+
+describe("empty response", () => {
+  it("keeps the previous batch when a response has no valid products", async () => {
+    const db = await openDb("e", new IDBFactory());
+    const store = memStore();
+    const handle = createCaptureHandler({ selfId: "me", save: (p, now) => upsertProducts(db, p, now), notify: vi.fn(), store, now: () => NOW });
+    await handle({ type: "capture", items: list.slice(0, 3), listParams: {} }, sender(1));
+    const before = await getBatch(store, 1);
+    await handle({ type: "capture", items: [], listParams: {} }, sender(1));
+    expect(await getBatch(store, 1)).toEqual(before);
+  });
+});
+
+describe("background wiring", () => {
+  const mk = (tabs: Array<{ id?: number; url?: string }> = []) => {
+    const cbs: Record<string, (...a: never[]) => void> = {};
+    const reg = (k: string) => ({ addListener: (cb: (...a: never[]) => void) => void (cbs[k] = cb) });
+    const setOptions = vi.fn().mockResolvedValue(undefined);
+    const store = memStore();
+    const get = vi.fn(async (id: number) => ({ url: id === 5 ? "https://affiliate.shopee.co.th/x" : "https://example.com/" }));
+    const query = vi.fn().mockResolvedValue(tabs);
+    const syncAll = wirePanel({
+      sidePanel: { setOptions },
+      store,
+      tabs: { query, get, onUpdated: reg("updated"), onActivated: reg("activated"), onRemoved: reg("removed") } as never,
+    });
+    return { cbs, setOptions, store, syncAll, query };
+  };
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+
+  it("onUpdated and onActivated set the panel options for that tab", async () => {
+    const { cbs, setOptions } = mk();
+    (cbs.updated as (...a: unknown[]) => void)(3, {}, { url: "https://affiliate.shopee.co.th/offer" });
+    (cbs.activated as (...a: unknown[]) => void)({ tabId: 5 });
+    (cbs.activated as (...a: unknown[]) => void)({ tabId: 6 });
+    await flush();
+    expect(setOptions.mock.calls.map((c) => c[0])).toEqual([
+      { tabId: 3, path: "sidepanel.html", enabled: true },
+      { tabId: 5, path: "sidepanel.html", enabled: true },
+      { tabId: 6, enabled: false },
+    ]);
+  });
+
+  it("onRemoved prunes only that tab's batch", async () => {
+    const { cbs, store } = mk();
+    const db = await openDb("w", new IDBFactory());
+    const handle = createCaptureHandler({ selfId: "me", save: (p, now) => upsertProducts(db, p, now), notify: vi.fn(), store, now: () => NOW });
+    await handle({ type: "capture", items: list.slice(0, 2), listParams: {} }, sender(1));
+    await handle({ type: "capture", items: list.slice(0, 2), listParams: {} }, sender(2));
+    (cbs.removed as (...a: unknown[]) => void)(1);
+    await flush();
+    expect(await getBatch(store, 1)).toBeNull();
+    expect((await getBatch(store, 2))?.batchId).toBe(1);
+  });
+
+  it("syncAll covers every tab and survives a failing tabs.query", async () => {
+    const ok = mk([{ id: 1, url: "https://affiliate.shopee.co.th/a" }, { id: 2 }, {}]);
+    ok.syncAll();
+    await flush();
+    expect(ok.setOptions.mock.calls.map((c) => c[0])).toEqual([{ tabId: 1, path: "sidepanel.html", enabled: true }, { tabId: 2, enabled: false }]);
+    const bad = mk();
+    bad.query.mockRejectedValue(new Error("boom"));
+    expect(() => bad.syncAll()).not.toThrow();
+    await flush();
+    expect(bad.setOptions).not.toHaveBeenCalled();
   });
 });

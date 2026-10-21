@@ -41,6 +41,14 @@ export async function recordBatch(store: KeyValueStore, tabId: number, itemIds: 
   return batch;
 }
 
+/** A closed tab's batch is dead weight. */
+export async function pruneBatch(store: KeyValueStore, tabId: number): Promise<void> {
+  const all = await getBatches(store);
+  if (!(String(tabId) in all)) return;
+  const { [String(tabId)]: _gone, ...rest } = all;
+  await store.set({ [BATCH_KEY]: rest });
+}
+
 export type ViewMode = "page" | "all";
 
 /** "page" keeps only the latest batch of the tab (none yet -> empty); "all" keeps every stored product. */
@@ -68,6 +76,35 @@ export async function refreshTab(reload: (tabId: number) => Promise<unknown>, ta
   if (tabId === null) return false;
   await reload(tabId);
   return true;
+}
+
+type Listeners<A extends unknown[]> = { addListener(cb: (...a: A) => void): void };
+export interface PanelWiringApi {
+  sidePanel: SidePanelApi;
+  store: KeyValueStore;
+  tabs: {
+    query(q: object): Promise<Array<{ id?: number; url?: string }>>;
+    get(id: number): Promise<{ url?: string }>;
+    onUpdated: Listeners<[number, unknown, { url?: string }]>;
+    onActivated: Listeners<[{ tabId: number }]>;
+    onRemoved: Listeners<[number]>;
+  };
+}
+
+/** Keeps the side panel enabled only on affiliate tabs and drops a closed tab's batch. Returns the full resync. */
+export function wirePanel(api: PanelWiringApi): () => void {
+  const sync = (tabId: number, url: string | undefined) => void Promise.resolve(syncPanelForTab(api.sidePanel, tabId, url)).catch(() => undefined);
+  const syncAll = () =>
+    void api.tabs.query({}).then(
+      (tabs) => {
+        for (const t of tabs) if (t.id !== undefined) sync(t.id, t.url);
+      },
+      () => undefined,
+    );
+  api.tabs.onUpdated.addListener((tabId, _change, tab) => sync(tabId, tab.url));
+  api.tabs.onActivated.addListener(({ tabId }) => void api.tabs.get(tabId).then((t) => sync(tabId, t.url), () => undefined));
+  api.tabs.onRemoved.addListener((tabId) => void pruneBatch(api.store, tabId).catch(() => undefined));
+  return syncAll;
 }
 
 export interface CaptureDeps {
@@ -99,11 +136,15 @@ export function createCaptureHandler(deps: CaptureDeps) {
     const { products, skipped } = normalize(m.items, now);
     const { added, updated } = await deps.save(products, now);
     if ((await getRoundStart(deps.store)) === null) await resetRound(deps.store, now);
-    const batch = await recordBatch(
-      deps.store,
-      tabId,
-      products.map((p) => p.id),
-    );
+    // An empty or all-invalid response keeps the previous batch instead of blanking the page view.
+    const batch =
+      products.length > 0
+        ? await recordBatch(
+            deps.store,
+            tabId,
+            products.map((p) => p.id),
+          )
+        : ((await getBatch(deps.store, tabId)) ?? { batchId: 0, itemIds: [] });
     try {
       await deps.notify({ type: "captured", added, updated, skipped, tabId, batchId: batch.batchId, itemIds: batch.itemIds });
     } catch {

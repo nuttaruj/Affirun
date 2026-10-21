@@ -1,6 +1,6 @@
 import { getJob, getVideo, listJobs, markClipped, putJob } from "../../lib/db";
 import { estimate, type Estimate } from "../../lib/clip/cost";
-import { isClipJob, type ClipJob, type ClipProgress, type ClipResult } from "../../lib/clip/job";
+import { isClipJob, type ClipJob, type JobState, type ClipProgress, type ClipResult } from "../../lib/clip/job";
 import { ClipRefusedError, resumeJobs as engineResume, runClip as engineRun, type ClipDeps } from "../../lib/clip/run";
 import type { Product } from "../../lib/research/shopee";
 
@@ -13,6 +13,8 @@ export interface ClipView {
   itemId: string;
   jobId?: string;
   phase: ClipPhase;
+  /** Structured engine stage of the last progress report (drives the step bar); absent before the first report. */
+  stage?: JobState;
   /** One line of Thai text for the row. */
   message: string;
   seconds?: number;
@@ -134,7 +136,7 @@ export function createClipController(env: ClipEnv) {
 
   const progressFor = (productId: string, itemId: string, phase: "running" | "resuming") => (p: ClipProgress) => {
     const old = views.get(productId);
-    set({ ...(old ?? { productId, itemId, costUsd: 0 }), productId, itemId, jobId: p.jobId, phase, message: `${STATE_TEXT[p.state] ?? p.state} (${p.segmentsDone}/${p.segmentsTotal} ช่วง)`, costUsd: old?.costUsd ?? 0 });
+    set({ ...(old ?? { productId, itemId, costUsd: 0 }), productId, itemId, jobId: p.jobId, phase, stage: p.state, message: `${STATE_TEXT[p.state] ?? p.state} (${p.segmentsDone}/${p.segmentsTotal} ช่วง)`, costUsd: old?.costUsd ?? 0 });
   };
 
   const dlOpts = (url: string, itemId: string) => ({ url, filename: downloadName(itemId, env.engine?.now?.()), conflictAction: "uniquify" as const, saveAs: false });

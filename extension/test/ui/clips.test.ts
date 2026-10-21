@@ -243,6 +243,22 @@ describe("result actions (real engine, fake Gemini)", () => {
     expect(c.totalCostUsd()).toBeCloseTo(2.25, 6);
   });
 
+  it("exposes the structured engine stage while a clip runs", async () => {
+    const { env } = await mkEnv();
+    const seen: Array<string | undefined> = [];
+    let c!: ReturnType<typeof createClipController>;
+    const runClip = vi.fn(async (_p: unknown, _o: unknown, d: { onProgress?: (p: unknown) => void }) => {
+      d.onProgress?.({ jobId: "job-1", state: "planning", segmentsDone: 0, segmentsTotal: 2 });
+      seen.push(c.views.get("shopee:1")?.stage);
+      d.onProgress?.({ jobId: "job-1", state: "generating", segmentsDone: 1, segmentsTotal: 2 });
+      seen.push(c.views.get("shopee:1")?.stage);
+      return doneResult();
+    });
+    c = createClipController({ ...env, runClip: runClip as never });
+    await c.confirm(product(), 20);
+    expect(seen).toEqual(["planning", "generating"]);
+  });
+
   it("needs_reconcile can be deleted, and deleting never sends anything", async () => {
     const { env, db, fake } = await mkEnv();
     await putJob(db, clipJob({ state: "needs_reconcile", status: "needs_reconcile", costUsd: 1 }));
