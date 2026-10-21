@@ -6,6 +6,8 @@ import { select, type Ranked } from "../../lib/research/score";
 import { isShopeeImageUrl } from "../../lib/research/shopee";
 import { KEY_STORAGE_NOTE, getGeminiKey, setGeminiKey, testGeminiKey } from "../../lib/settings";
 import { createPageSink } from "../../lib/sink";
+import { CLIP_LENGTHS, confirmText, createClipController, fmtUsd, type ClipController } from "./clips";
+import type { Product } from "../../lib/research/shopee";
 
 async function findShopeeTab(): Promise<number | null> {
   const tabs = await chrome.tabs.query({ url: "https://affiliate.shopee.co.th/*" });
@@ -32,6 +34,9 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [rows, setRows] = useState<Ranked[]>([]);
   const catId = cat === "" ? null : Number(cat);
+  const [, setTick] = useState(0);
+  const [dialog, setDialog] = useState<{ product: Product; seconds: number } | null>(null);
+  const clipsRef = useRef<ClipController | null>(null);
 
   useEffect(() => {
     void getGeminiKey().then(setKey);
@@ -43,6 +48,27 @@ export function App() {
     };
     chrome.runtime.onMessage.addListener(onMsg);
     return () => chrome.runtime.onMessage.removeListener(onMsg);
+  }, []);
+
+  // Clips: resume saved jobs once when the panel opens; Blob URLs are revoked when it closes.
+  useEffect(() => {
+    let off = false;
+    void getDb().then((db) => {
+      if (off) return;
+      const c = createClipController({
+        db,
+        getKey: getGeminiKey,
+        download: (o) => chrome.downloads.download(o),
+        onChange: () => setTick((n) => n + 1),
+      });
+      clipsRef.current = c;
+      void c.mount();
+    });
+    return () => {
+      off = true;
+      clipsRef.current?.dispose();
+      clipsRef.current = null;
+    };
   }, []);
 
   // The list survives closing and reopening the panel: it is read back from IndexedDB, not kept in memory.
@@ -107,6 +133,9 @@ export function App() {
     if (tabRef.current !== null) void chrome.tabs.sendMessage(tabRef.current, { type: "affirun:cancel" }).catch(() => undefined);
     setStatus("กำลังหยุดหลังหน้าปัจจุบัน...");
   };
+
+  const clips = clipsRef.current;
+  const est = dialog && clips ? clips.estimate(dialog.seconds) : null;
 
   return (
     <main style={{ fontFamily: "sans-serif", padding: 8, fontSize: 13 }}>
@@ -178,15 +207,72 @@ export function App() {
                 <td>{r.product.commissionTHB === null ? "-" : `฿${r.product.commissionTHB.toFixed(0)}`}</td>
                 <td>{r.reason}</td>
                 <td>
-                  <button disabled title="เปิดใช้งานในขั้นตอนถัดไป">
+                  <button disabled={!clips || clips.isBusy(r.product.id)} onClick={() => setDialog({ product: r.product, seconds: 20 })}>
                     สร้างคลิป
                   </button>
+                  {clips?.views.get(r.product.id) && <ClipResultView c={clips} productId={r.product.id} link={r.product.affiliateLink} />}
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
       )}
+      {clips && <p>ค่าใช้จ่ายรวมโดยประมาณ {fmtUsd(clips.totalCostUsd())}</p>}
+      {dialog && est && (
+        <div role="dialog" aria-label="ยืนยันสร้างคลิป" style={{ position: "fixed", inset: 8, background: "#fff", border: "1px solid #888", padding: 8, overflow: "auto" }}>
+          <p>{dialog.product.title}</p>
+          <label>
+            ความยาวที่ขอ{" "}
+            <select value={dialog.seconds} onChange={(e) => setDialog({ ...dialog, seconds: Number(e.target.value) })}>
+              {CLIP_LENGTHS.map((n) => (
+                <option key={n} value={n}>
+                  {n} วินาที
+                </option>
+              ))}
+            </select>
+          </label>
+          <p role="alert">{confirmText(est)}</p>
+          <button
+            disabled={!est.allowed || !clips || clips.isBusy(dialog.product.id)}
+            onClick={() => {
+              const d = dialog;
+              setDialog(null);
+              void clips?.confirm(d.product, d.seconds);
+            }}
+          >
+            ยืนยันและเริ่มสร้าง (เสียเงินตามจริง)
+          </button>{" "}
+          <button onClick={() => setDialog(null)}>ยกเลิก</button>
+        </div>
+      )}
     </main>
+  );
+}
+
+function ClipResultView({ c, productId, link }: { c: ClipController; productId: string; link: string | null }) {
+  const v = c.views.get(productId);
+  if (!v) return null;
+  return (
+    <div style={{ marginTop: 4 }}>
+      <div role="status">
+        {v.message}
+        {v.reason ? ` · ${v.reason}` : ""} · ค่าใช้จ่ายโดยประมาณ {fmtUsd(v.costUsd)}
+      </div>
+      {v.blobUrl && <video src={v.blobUrl} controls width={160} />}
+      {v.caption && (
+        <p>
+          {v.caption} {(v.hashtags ?? []).join(" ")}
+        </p>
+      )}
+      {v.blobUrl && link && <p>ลิงก์แอฟฟิลิเอต: {link}</p>}
+      {v.phase === "paused" && !c.resuming && <button onClick={() => void c.resume()}>ทำต่อ</button>}
+      {v.blobUrl && (
+        <>
+          <button onClick={() => void c.copyCaption(productId, (t) => navigator.clipboard.writeText(t), link)}>คัดลอกแคปชัน</button>{" "}
+          <button onClick={() => void c.download(productId)}>ดาวน์โหลด</button>
+        </>
+      )}
+      {(v.phase === "done" || v.phase === "failed") && <button onClick={() => void c.remove(productId)}>ลบ</button>}
+    </div>
   );
 }
