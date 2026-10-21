@@ -3,12 +3,13 @@ import { readFile, rename } from "node:fs/promises";
 import { join } from "node:path";
 import { createAttemptLog, type AttemptLog } from "../cost.js";
 import { compose, TimingError } from "../media/compose.js";
+import { probe } from "../media/ffprobe.js";
 import type { Caption } from "../media/ass.js";
 import { HttpError, isRateLimit, isRejection, NetworkError, type OpenRouterClient } from "../openrouter/http.js";
 import { speak } from "../openrouter/tts.js";
 import { downloadVideo, imageToDataUri, pollVideo, submitVideo } from "../openrouter/video.js";
-import { PlanError, planClip } from "../plan/planner.js";
-import type { CreativePlan, ProductInput } from "../plan/schema.js";
+import { PlanError, planClip, planFull } from "../plan/planner.js";
+import type { CreativePlan, FullPlan, ProductInput } from "../plan/schema.js";
 import {
   acquireLock,
   assertJobMatches,
@@ -19,6 +20,7 @@ import {
   writeAtomic,
   type AttemptCost,
   type Job,
+  type JobMode,
   type JobState,
   type StepRecord,
 } from "./job.js";
@@ -29,6 +31,8 @@ export const MAX_RATE_LIMIT_TRIES = 3;
 
 export interface RunOptions {
   client: OpenRouterClient;
+  /** Default "compose" for direct callers; make:clip defaults to "full". */
+  mode?: JobMode;
   runsDir: string;
   jobId: string;
   product: ProductInput;
@@ -117,7 +121,8 @@ export async function runJob(o: RunOptions): Promise<Job> {
 
 async function runLocked(o: RunOptions): Promise<Job> {
   const dir = jobDir(o.runsDir, o.jobId);
-  const params = { model: o.model, resolution: o.resolution, seconds: o.seconds, shotSeconds: o.shotSeconds };
+  const mode: JobMode = o.mode ?? "compose";
+  const params = { mode, model: o.model, resolution: o.resolution, seconds: o.seconds, shotSeconds: o.shotSeconds };
   const stored = await loadJob(o.runsDir, o.jobId);
   if (stored) assertJobMatches(stored, params);
   const job = stored ?? newJob(o.jobId, params);
@@ -152,25 +157,28 @@ async function runLocked(o: RunOptions): Promise<Job> {
 
   // ---- plan ----
   let plan: CreativePlan | null = null;
+  let fullPlan: FullPlan | null = null;
   settleInFlight(job.plan, "planner request");
   if (job.plan.state === "done") {
-    if (existsSync(planPath)) plan = JSON.parse(await readFile(planPath, "utf8")) as CreativePlan;
-    else stop(job.plan, "failed", "plan.json is missing");
+    if (existsSync(planPath)) {
+      const raw = JSON.parse(await readFile(planPath, "utf8"));
+      if (mode === "full") fullPlan = raw as FullPlan;
+      else plan = raw as CreativePlan;
+    } else stop(job.plan, "failed", "plan.json is missing");
   } else if (job.plan.state === "pending") {
     job.plan.state = "submitting";
     await store.save();
     const cap = capture(baseLog);
     try {
-      plan = await planClip(o.client, o.product, o.images, {
-        targetSeconds: o.seconds,
-        shotSeconds: o.shotSeconds,
-        log: cap.log,
-      });
+      let made: CreativePlan | FullPlan;
+      if (mode === "full") made = fullPlan = await planFull(o.client, o.product, o.images, { seconds: o.seconds, log: cap.log });
+      else made = plan = await planClip(o.client, o.product, o.images, { targetSeconds: o.seconds, shotSeconds: o.shotSeconds, log: cap.log });
       job.plan.costs.push(...cap.seen.results);
-      await writeAtomic(planPath, JSON.stringify(plan, null, 2));
+      await writeAtomic(planPath, JSON.stringify(made, null, 2));
       job.plan.state = "done";
       job.plan.file = rel(planPath);
-      job.shots = plan.shots.map(() => ({ state: "pending", attempts: 0, costs: [], failedJobIds: [] }));
+      const count = fullPlan ? 1 : plan!.shots.length;
+      job.shots = Array.from({ length: count }, () => ({ state: "pending", attempts: 0, costs: [], failedJobIds: [] }));
     } catch (e) {
       job.plan.costs.push(...cap.seen.results);
       if (e instanceof PlanError) stop(job.plan, "failed", e.message);
@@ -181,9 +189,12 @@ async function runLocked(o: RunOptions): Promise<Job> {
   }
 
   // ---- shots + voice, in parallel ----
-  if (plan && !stopped) {
-    const images = await Promise.all(o.images.map(imageToDataUri));
-    const livePlan = plan;
+  // One video spec per shot: compose mode has N silent shots, full mode one clip with model audio.
+  const specs: { prompt: string; duration: number; audio: boolean }[] = fullPlan
+    ? [{ prompt: fullPlan.videoPrompt, duration: o.seconds, audio: true }]
+    : (plan?.shots ?? []).map((sh) => ({ prompt: sh.prompt, duration: o.shotSeconds, audio: false }));
+  if ((plan || fullPlan) && !stopped) {
+    const images = await Promise.all((mode === "full" ? o.images.slice(0, 1) : o.images).map(imageToDataUri));
     // A step that already failed or may have been billed ends the job: spend nothing more on its siblings.
     if ([job.voice, ...job.shots].some((r) => r.state === "failed" || r.state === "needs_reconcile")) halt();
 
@@ -196,7 +207,7 @@ async function runLocked(o: RunOptions): Promise<Job> {
       await store.save();
       const cap = capture(baseLog);
       try {
-        const r = await speak(o.client, livePlan.narration, { outPath: join(dir, "voice.wav"), log: cap.log });
+        const r = await speak(o.client, plan!.narration, { outPath: join(dir, "voice.wav"), log: cap.log });
         v.costs.push({ providerJobId: r.generationId, status: "completed", cost: r.cost });
         v.file = rel(r.path);
         v.duration = r.duration;
@@ -211,8 +222,8 @@ async function runLocked(o: RunOptions): Promise<Job> {
 
     const runShot = async (i: number) => {
       const s = job.shots[i]!;
-      const shotPlan = livePlan.shots[i]!;
-      const outPath = join(dir, `shot-${i}.mp4`);
+      const spec = specs[i]!;
+      const outPath = mode === "full" ? finalPath : join(dir, `shot-${i}.mp4`);
       settleInFlight(s, `shot ${i} submit`);
       for (;;) {
         if (s.file && existsSync(join(dir, s.file))) {
@@ -239,11 +250,12 @@ async function runLocked(o: RunOptions): Promise<Job> {
                 o.client,
                 {
                   model: o.model,
-                  prompt: shotPlan.prompt,
+                  prompt: spec.prompt,
                   imageDataUri: images[i % images.length]!,
-                  duration: o.shotSeconds,
+                  duration: spec.duration,
                   resolution: o.resolution,
                   aspectRatio: "9:16",
+                  generateAudio: spec.audio,
                 },
                 cap.log,
               );
@@ -321,7 +333,8 @@ async function runLocked(o: RunOptions): Promise<Job> {
       }
     };
 
-    const tasks = [runVoice, ...livePlan.shots.map((_, i) => () => runShot(i))];
+    const shotTasks = specs.map((_, i) => () => runShot(i));
+    const tasks = fullPlan ? shotTasks : [runVoice, ...shotTasks];
     let next = 0;
     const worker = async () => {
       while (next < tasks.length) {
@@ -340,7 +353,32 @@ async function runLocked(o: RunOptions): Promise<Job> {
 
   // ---- compose ----
   const c = job.compose;
-  if (plan && !stopped && job.voice.state === "done" && job.shots.every((s) => s.state === "done")) {
+  if (fullPlan && !stopped && job.shots.length === 1 && job.shots[0]!.state === "done" && c.state !== "done") {
+    // The downloaded clip is the deliverable. ffprobe is optional: without it we skip the audio check.
+    let media: Job["media"];
+    let invalid: string | undefined;
+    try {
+      const m = await probe(finalPath, o.env);
+      media = { duration: m.duration, hasAudio: m.hasAudio };
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") notes.push(`ffprobe unavailable, skipped media check: ${msg(e)}`);
+      else invalid = msg(e);
+    }
+    if (media) job.media = media;
+    if (invalid) {
+      stop(c, "failed", `invalid video file: ${invalid}`);
+    } else if (media && !media.hasAudio) {
+      stop(c, "failed", "model returned no audio");
+    } else {
+      c.state = "done";
+      c.file = rel(finalPath);
+    }
+    await store.save();
+  }
+  if (fullPlan && c.state === "done") {
+    await writeAtomic(join(dir, "post.txt"), `${fullPlan.postCaption}\n\n${fullPlan.hashtags.join(" ")}\n`);
+  }
+  if (plan && !fullPlan && !stopped && job.voice.state === "done" && job.shots.every((s) => s.state === "done")) {
     if (!(c.state === "done" && existsSync(finalPath))) {
       const tmpOut = join(dir, "final.tmp.mp4");
       try {

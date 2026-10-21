@@ -4,12 +4,21 @@ import { isRejection, type OpenRouterClient } from "../openrouter/http.js";
 import { imageToDataUri } from "../openrouter/video.js";
 import {
   DEFAULT_MAX_THAI_CHARS_PER_SECOND,
+  fullSystemPrompt,
   MAX_CAPTION_CHARS,
   narrationBudget,
   systemPrompt,
   userText,
 } from "./prompt.js";
-import { CreativePlanSchema, creativePlanJsonSchema, type CreativePlan, type ProductInput } from "./schema.js";
+import {
+  CreativePlanSchema,
+  FullPlanSchema,
+  creativePlanJsonSchema,
+  fullPlanJsonSchema,
+  type CreativePlan,
+  type FullPlan,
+  type ProductInput,
+} from "./schema.js";
 
 export const PLANNER_MODEL = "google/gemini-3.7-flash";
 export const PLANNER_TIMEOUT_MS = 180_000;
@@ -37,21 +46,19 @@ interface ChatResponse {
 
 const len = (s: string) => [...s].length;
 
-/** Exactly one chat call; the result is validated, never repaired or retried. */
-export async function planClip(
+
+/** The single chat call shared by both planners: logs intent/result, returns the parsed JSON, validates nothing else. */
+async function callPlanner(
   client: OpenRouterClient,
-  product: ProductInput,
   imagePaths: string[],
-  opts: PlanOptions,
-): Promise<CreativePlan> {
-  if (!(opts.shotSeconds > 0) || opts.targetSeconds % opts.shotSeconds !== 0) {
-    throw new Error(`targetSeconds ${opts.targetSeconds} must be a whole multiple of shotSeconds ${opts.shotSeconds}`);
-  }
-  const maxCps = opts.maxThaiCharsPerSecond ?? DEFAULT_MAX_THAI_CHARS_PER_SECOND;
-  const pp = { targetSeconds: opts.targetSeconds, shotSeconds: opts.shotSeconds, maxThaiCharsPerSecond: maxCps };
+  product: ProductInput,
+  system: string,
+  schemaName: string,
+  schema: Record<string, unknown>,
+  opts: { timeoutMs?: number; log?: AttemptLog },
+): Promise<unknown> {
   const uris = await Promise.all(imagePaths.map(imageToDataUri));
   const text = userText(product);
-  const system = systemPrompt(pp);
   const body = {
     model: PLANNER_MODEL,
     messages: [
@@ -64,10 +71,7 @@ export async function planClip(
         ],
       },
     ],
-    response_format: {
-      type: "json_schema",
-      json_schema: { name: "creative_plan", strict: true, schema: creativePlanJsonSchema },
-    },
+    response_format: { type: "json_schema", json_schema: { name: schemaName, strict: true, schema } },
   };
 
   const h = createHash("sha256").update(system).update("\0").update(text);
@@ -92,12 +96,26 @@ export async function planClip(
 
   const content = res.choices?.[0]?.message?.content;
   if (typeof content !== "string" || content.trim() === "") throw new PlanError("empty model response");
-  let raw: unknown;
   try {
-    raw = JSON.parse(content);
+    return JSON.parse(content);
   } catch {
     throw new PlanError("response is not valid JSON");
   }
+}
+
+/** Exactly one chat call; the result is validated, never repaired or retried. */
+export async function planClip(
+  client: OpenRouterClient,
+  product: ProductInput,
+  imagePaths: string[],
+  opts: PlanOptions,
+): Promise<CreativePlan> {
+  if (!(opts.shotSeconds > 0) || opts.targetSeconds % opts.shotSeconds !== 0) {
+    throw new Error(`targetSeconds ${opts.targetSeconds} must be a whole multiple of shotSeconds ${opts.shotSeconds}`);
+  }
+  const maxCps = opts.maxThaiCharsPerSecond ?? DEFAULT_MAX_THAI_CHARS_PER_SECOND;
+  const pp = { targetSeconds: opts.targetSeconds, shotSeconds: opts.shotSeconds, maxThaiCharsPerSecond: maxCps };
+  const raw = await callPlanner(client, imagePaths, product, systemPrompt(pp), "creative_plan", creativePlanJsonSchema, opts);
   const parsed = CreativePlanSchema.safeParse(raw);
   if (!parsed.success) {
     throw new PlanError(`schema violation: ${parsed.error.issues.map((i) => `${i.path.join(".")} ${i.message}`).join("; ")}`);
@@ -116,6 +134,35 @@ export async function planClip(
     if (len(c.text) > MAX_CAPTION_CHARS) throw new PlanError(`caption ${i} is ${len(c.text)} chars > ${MAX_CAPTION_CHARS}`);
   });
   const budget = narrationBudget(pp);
+  if (len(plan.narration) > budget) throw new PlanError(`narration ${len(plan.narration)} chars > budget ${budget}`);
+  return plan;
+}
+
+export interface FullPlanOptions {
+  seconds: number;
+  maxThaiCharsPerSecond?: number;
+  timeoutMs?: number;
+  log?: AttemptLog;
+}
+
+/** Exactly one chat call for Full mode: the Thai narration must sit verbatim inside the English video prompt. */
+export async function planFull(
+  client: OpenRouterClient,
+  product: ProductInput,
+  imagePaths: string[],
+  opts: FullPlanOptions,
+): Promise<FullPlan> {
+  if (!(opts.seconds > 0)) throw new Error(`seconds ${opts.seconds} must be positive`);
+  const maxCps = opts.maxThaiCharsPerSecond ?? DEFAULT_MAX_THAI_CHARS_PER_SECOND;
+  const pp = { seconds: opts.seconds, maxThaiCharsPerSecond: maxCps };
+  const raw = await callPlanner(client, imagePaths, product, fullSystemPrompt(pp), "full_plan", fullPlanJsonSchema, opts);
+  const parsed = FullPlanSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new PlanError(`schema violation: ${parsed.error.issues.map((i) => `${i.path.join(".")} ${i.message}`).join("; ")}`);
+  }
+  const plan = parsed.data;
+  if (!plan.videoPrompt.includes(`"${plan.narration}"`)) throw new PlanError("narration is not quoted verbatim (in double quotes) in videoPrompt");
+  const budget = narrationBudget({ targetSeconds: opts.seconds, maxThaiCharsPerSecond: maxCps });
   if (len(plan.narration) > budget) throw new PlanError(`narration ${len(plan.narration)} chars > budget ${budget}`);
   return plan;
 }

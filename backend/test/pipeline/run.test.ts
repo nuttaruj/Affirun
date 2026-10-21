@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { beforeAll, describe, expect, it } from "vitest";
 import { main } from "../../scripts/make-clip.js";
 import { ffmpegBin, probe } from "../../src/media/ffprobe.js";
+import { jobIdFor } from "../../src/pipeline/job.js";
 import { buildCaptions } from "../../src/pipeline/run.js";
 import type { Job } from "../../src/pipeline/job.js";
 
@@ -33,7 +34,28 @@ const plan = {
 const filters = (await execFileP(ffmpegBin(), ["-hide_banner", "-filters"])).stdout;
 const hasSubtitles = /^\s*\S+\s+subtitles\s/m.test(filters);
 
+const VEO = "google/veo-3.1-lite";
+const fullCatalog = {
+  data: [
+    {
+      id: VEO,
+      generate_audio: true,
+      supported_resolutions: ["720p"],
+      supported_durations: [4, 6, 8],
+      pricing_skus: { duration_seconds_with_audio_720p: "0.05", duration_seconds_without_audio_720p: "0.03" },
+    },
+  ],
+};
+const NARRATION = "ขวดน้ำเก็บอุณหภูมิ เปิดง่าย";
+const fullPlan = {
+  videoPrompt: `Vertical 9:16, hands demonstrating the bottle, voiceover in Thai: "${NARRATION}"`,
+  narration: NARRATION,
+  postCaption: "ขวดน้ำเก็บอุณหภูมิ",
+  hashtags: ["#ขวดน้ำ"],
+};
+
 let mp4: Buffer;
+let mp4Audio: Buffer;
 beforeAll(async () => {
   const d = await mkdtemp(join(tmpdir(), "affirun-clip-"));
   const p = join(d, "c.mp4");
@@ -43,6 +65,14 @@ beforeAll(async () => {
     "-c:v", "libx264", "-pix_fmt", "yuv420p", p,
   ]);
   mp4 = await readFile(p);
+  const pa = join(d, "a.mp4");
+  await execFileP(ffmpegBin(), [
+    "-hide_banner", "-loglevel", "error", "-y",
+    "-f", "lavfi", "-i", "testsrc=size=360x640:rate=25:duration=2",
+    "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", pa,
+  ]);
+  mp4Audio = await readFile(pa);
 }, 60_000);
 
 interface Call { method: string; url: string; body?: any }
@@ -62,6 +92,8 @@ interface Behavior {
   chatResponse?: () => Response;
   /** replaces the answer to GET /videos/models (n = 1-based call count; call 1 is make:clip's own) */
   catalogResponse?: (n: number) => Response | undefined;
+  /** bytes served for a video download; default silent mp4 */
+  videoBytes?: Buffer;
 }
 
 function provider(b: Behavior = {}) {
@@ -97,7 +129,7 @@ function provider(b: Behavior = {}) {
     const m = /^\/videos\/([^/?]+)(\/content.*)?$/.exec(u);
     if (m) {
       const info = jobs.get(m[1]!)!;
-      if (m[2]) return new Response(new Uint8Array(mp4));
+      if (m[2]) return new Response(new Uint8Array(b.videoBytes ?? mp4));
       const polls = (pollCount.get(info.prompt) ?? 0) + 1;
       pollCount.set(info.prompt, polls);
       const forced = b.pollResponse?.(info.prompt, polls);
@@ -124,9 +156,9 @@ async function setup() {
   await writeFile(join(dir, "2.jpg"), Buffer.from([0xff, 0xd8, 0xff, 0xe0, 9, 9, 9]));
   const runsDir = join(base, "runs");
   const lines: string[] = [];
-  const run = (fetchImpl: typeof fetch, extra: string[] = ["--confirm-spend"]) =>
-    main(["--product", "samples/bottle", "--model", MODEL, "--resolution", "480p", "--seconds", "15", ...extra], {
-      env: { OPENROUTER_API_KEY: KEY },
+  const run = (fetchImpl: typeof fetch, extra: string[] = ["--confirm-spend"], env: NodeJS.ProcessEnv = {}, mode = "compose") =>
+    main(["--product", "samples/bottle", "--model", MODEL, "--mode", mode, "--resolution", "480p", "--seconds", "15", ...extra], {
+      env: { OPENROUTER_API_KEY: KEY, ...env },
       fetchImpl,
       baseDir: base,
       runsDir,
@@ -257,6 +289,108 @@ describe("make:clip", () => {
     expect(posts(p.calls)).toHaveLength(0);
     expect(t.lines.join("\n")).toContain("video estimate $0.3000");
     expect(t.lines.join("\n")).toContain("planner/TTS ~$0.05 (estimate)");
+  });
+});
+
+const FULL = ["--model", VEO, "--resolution", "720p", "--seconds", "8"];
+const fullProvider = (b: Behavior = {}) =>
+  provider({
+    catalogResponse: () => new Response(JSON.stringify(fullCatalog)),
+    chatResponse: () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(fullPlan) } }], usage: { cost: 0.001 } })),
+    videoBytes: mp4Audio,
+    ...b,
+  });
+
+describe("make:clip --mode full", () => {
+  it("planner 1 + video 1 + TTS 0, generate_audio true, final.mp4 + post.txt + cost.json; rerun 0 POSTs", async () => {
+    const t = await setup();
+    const p = fullProvider();
+    expect(await t.run(p.fetchImpl, [...JOB, ...FULL], {}, "full")).toBe(0);
+    expect(count(p.calls, "/chat/completions")).toBe(1);
+    expect(count(p.calls, "/videos")).toBe(1);
+    expect(count(p.calls, "/audio/speech")).toBe(0);
+    const body = posts(p.calls).find((c) => c.url === "/videos")!.body;
+    expect(body).toMatchObject({ model: VEO, generate_audio: true, duration: 8, resolution: "720p", aspect_ratio: "9:16" });
+    expect(body.prompt).toContain(NARRATION);
+    expect(body.frame_images).toHaveLength(1);
+    const dir = await t.jobIdDir();
+    expect((await probe(join(dir, "final.mp4"))).hasAudio).toBe(true);
+    expect(await readFile(join(dir, "post.txt"), "utf8")).toBe("ขวดน้ำเก็บอุณหภูมิ\n\n#ขวดน้ำ\n");
+    const cost = JSON.parse(await readFile(join(dir, "cost.json"), "utf8"));
+    expect(cost.total).toBeCloseTo(0.001 + 0.1, 6);
+    const j = await t.job();
+    expect(j).toMatchObject({ mode: "full", state: "done", media: { hasAudio: true } });
+
+    const again = fullProvider();
+    expect(await t.run(again.fetchImpl, [...JOB, ...FULL], {}, "full")).toBe(0);
+    expect(again.calls).toHaveLength(0);
+  }, 90_000);
+
+  it("works without ffprobe: still final.mp4, media metadata skipped", async () => {
+    const t = await setup();
+    const p = fullProvider();
+    expect(await t.run(p.fetchImpl, [...JOB, ...FULL], { FFPROBE_PATH: "/nonexistent/ffprobe" }, "full")).toBe(0);
+    const j = await t.job();
+    expect(j.state).toBe("done");
+    expect(j.media).toBeUndefined();
+    expect((await stat(join(await t.jobIdDir(), "final.mp4"))).size).toBeGreaterThan(0);
+  }, 90_000);
+
+  it("corrupt download with ffprobe present -> failed 'invalid video file', file kept", async () => {
+    const t = await setup();
+    const p = fullProvider({ videoBytes: Buffer.from("not a video") });
+    expect(await t.run(p.fetchImpl, [...JOB, ...FULL], {}, "full")).toBe(1);
+    const j = await t.job();
+    expect(j.state).toBe("failed");
+    expect(j.reason).toContain("invalid video file");
+    expect((await stat(join(await t.jobIdDir(), "final.mp4"))).size).toBeGreaterThan(0);
+  }, 90_000);
+
+  it("seconds outside supported_durations -> error before any POST", async () => {
+    const t = await setup();
+    const p = fullProvider();
+    await expect(t.run(p.fetchImpl, [...JOB, ...FULL, "--seconds", "7"], {}, "full")).rejects.toThrow(/does not support duration 7s/);
+    expect(posts(p.calls)).toHaveLength(0);
+  });
+
+  it("model that cannot generate audio -> error before any POST", async () => {
+    const t = await setup();
+    const noAudio = { data: [{ ...fullCatalog.data[0]!, generate_audio: false }] };
+    const p = fullProvider({ catalogResponse: () => new Response(JSON.stringify(noAudio)) });
+    await expect(t.run(p.fetchImpl, [...JOB, ...FULL], {}, "full")).rejects.toThrow(/cannot generate audio/);
+    expect(posts(p.calls)).toHaveLength(0);
+  });
+
+  it("result without an audio stream -> failed 'model returned no audio', file kept, rerun 0 POSTs", async () => {
+    const t = await setup();
+    const p = fullProvider({ videoBytes: mp4 });
+    expect(await t.run(p.fetchImpl, [...JOB, ...FULL], {}, "full")).toBe(1);
+    const j = await t.job();
+    expect(j.state).toBe("failed");
+    expect(j.reason).toContain("model returned no audio");
+    expect((await stat(join(await t.jobIdDir(), "final.mp4"))).size).toBeGreaterThan(0);
+    const again = fullProvider({ videoBytes: mp4 });
+    expect(await t.run(again.fetchImpl, [...JOB, ...FULL], {}, "full")).toBe(1);
+    expect(posts(again.calls)).toHaveLength(0);
+  }, 90_000);
+
+  it("without --confirm-spend prints the with-audio estimate ($0.40 for 720p 8s) and sends 0 POSTs", async () => {
+    const t = await setup();
+    const p = fullProvider();
+    expect(await t.run(p.fetchImpl, FULL, {}, "full")).toBe(0);
+    expect(posts(p.calls)).toHaveLength(0);
+    expect(t.lines.join("\n")).toContain("video estimate $0.4000");
+  });
+});
+
+describe("jobIdFor", () => {
+  it("keeps the legacy compose id (old 5-part formula) and gives full a different one", async () => {
+    const { createHash } = await import("node:crypto");
+    const k = { productDir: "/p", model: "m", resolution: "480p", seconds: 30, shotSeconds: 5 };
+    const legacy = createHash("sha256").update(["/p", "m", "480p", 30, 5].join("\0")).digest("hex").slice(0, 12);
+    expect(jobIdFor(k)).toBe(legacy);
+    expect(jobIdFor({ ...k, mode: "compose" })).toBe(legacy);
+    expect(jobIdFor({ ...k, mode: "full" })).not.toBe(legacy);
   });
 });
 

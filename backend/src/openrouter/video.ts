@@ -11,6 +11,8 @@ export interface VideoModelInfo {
   supported_resolutions?: string[];
   supported_durations?: number[];
   pricing_skus?: Record<string, string | number>;
+  /** Catalog capability flag; only an explicit true counts as able to generate audio. */
+  generate_audio?: boolean | string | number;
 }
 
 export interface SubmitParams {
@@ -20,6 +22,8 @@ export interface SubmitParams {
   duration: number;
   resolution: string;
   aspectRatio: "9:16";
+  /** Default false: the compose pipeline adds its own voice. */
+  generateAudio?: boolean;
 }
 
 export interface VideoStatus {
@@ -57,6 +61,15 @@ export function assertSupported(
   return info;
 }
 
+export const canGenerateAudio = (info: VideoModelInfo): boolean =>
+  info.generate_audio === true || info.generate_audio === "true" || info.generate_audio === 1;
+
+/** Throws before any paid request when the model's catalog entry does not offer audio generation. */
+export function assertAudioCapable(info: VideoModelInfo): VideoModelInfo {
+  if (!canGenerateAudio(info)) throw new Error(`${info.id} cannot generate audio (generate_audio is ${String(info.generate_audio)} in /videos/models)`);
+  return info;
+}
+
 export function mimeFromMagic(b: Buffer): string {
   if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
   if (b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])))
@@ -81,7 +94,8 @@ export async function submitVideo(
   log?: AttemptLog,
 ): Promise<string> {
   const models = await listVideoModels(client);
-  assertSupported(models.find((m) => m.id === p.model), p.model, p.duration, p.resolution);
+  const info = assertSupported(models.find((m) => m.id === p.model), p.model, p.duration, p.resolution);
+  if (p.generateAudio) assertAudioCapable(info);
 
   log?.append({
     type: "intent",
@@ -96,7 +110,7 @@ export async function submitVideo(
       duration: p.duration,
       resolution: p.resolution,
       aspect_ratio: p.aspectRatio,
-      generate_audio: false,
+      generate_audio: p.generateAudio === true,
       frame_images: [{ type: "image_url", image_url: { url: p.imageDataUri }, frame_type: "first_frame" }],
     });
   } catch (e) {
@@ -198,21 +212,29 @@ export async function downloadVideo(
 /**
  * USD estimate from pricing_skus; null when no per-second rate is recognised
  * (e.g. token-priced models). `cents_per_*` keys are cents; others are USD.
- * We always send generate_audio:false, so `_without_audio` rates apply.
+ * Without `audio` we send generate_audio:false, so `_without_audio` rates apply.
+ * With `audio`, only a `duration_seconds_with_audio` sku counts; without one the price is unknown (null).
  */
-export function estimateCost(info: VideoModelInfo, duration: number, resolution: string): number | null {
+export function estimateCost(
+  info: VideoModelInfo,
+  duration: number,
+  resolution: string,
+  opts: { audio?: boolean } = {},
+): number | null {
   const skus = info.pricing_skus ?? {};
   // A blank string would coerce to 0 and underestimate; treat it as absent.
   const val = (k: string) => (k in skus && String(skus[k]).trim() !== "" ? Number(skus[k]) : NaN);
+  const first = (bases: string[], sfx: string) => bases.map((b) => val(b + sfx)).find(Number.isFinite);
   let rate = NaN;
   for (const sfx of [`_${resolution}`, ""]) {
+    if (opts.audio) {
+      const a = first(["duration_seconds_with_audio"], sfx);
+      if (a !== undefined) { rate = a; break; }
+      continue;
+    }
     const cents = val(`cents_per_video_output_second${sfx}`) / 100;
     if (Number.isFinite(cents)) { rate = cents; break; }
-    const usd = [
-      "image_to_video_duration_seconds",
-      "duration_seconds_without_audio",
-      "duration_seconds",
-    ].map((b) => val(b + sfx)).find(Number.isFinite);
+    const usd = first(["image_to_video_duration_seconds", "duration_seconds_without_audio", "duration_seconds"], sfx);
     if (usd !== undefined) { rate = usd; break; }
   }
   if (!Number.isFinite(rate)) return null;

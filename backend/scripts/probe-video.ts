@@ -8,6 +8,7 @@ import { loadConfig } from "../src/config.js";
 import { createAttemptLog, type Cost } from "../src/cost.js";
 import { createClient, type FetchLike } from "../src/openrouter/http.js";
 import {
+  assertAudioCapable,
   assertSupported,
   downloadVideo,
   estimateCost,
@@ -25,6 +26,7 @@ export interface ProbeInfo {
   duration: string;
   fps: string;
   size: string;
+  audio?: boolean;
 }
 
 export interface ProbeDeps {
@@ -41,22 +43,22 @@ export interface ProbeDeps {
 export async function ffprobeInfo(file: string): Promise<ProbeInfo> {
   const { stdout } = await execFileP("ffprobe", [
     "-v", "error",
-    "-select_streams", "v:0",
-    "-show_entries", "stream=width,height,r_frame_rate:format=duration",
+    "-show_entries", "stream=codec_type,width,height,r_frame_rate:format=duration",
     "-of", "json",
     file,
   ]);
   const j = JSON.parse(stdout) as {
-    streams?: { width?: number; height?: number; r_frame_rate?: string }[];
+    streams?: { codec_type?: string; width?: number; height?: number; r_frame_rate?: string }[];
     format?: { duration?: string };
   };
-  const s = j.streams?.[0];
+  const s = j.streams?.find((x) => x.codec_type === "video");
   const [n, d] = (s?.r_frame_rate ?? "").split("/").map(Number);
   const fps = n && d ? (n / d).toFixed(2) : "?";
   return {
     duration: j.format?.duration ? Number(j.format.duration).toFixed(2) + "s" : "?",
     fps,
     size: s?.width && s?.height ? `${s.width}x${s.height}` : "?",
+    audio: !!j.streams?.some((x) => x.codec_type === "audio"),
   };
 }
 
@@ -77,11 +79,13 @@ export async function main(argv: string[], deps: ProbeDeps = {}): Promise<number
       models: { type: "string" },
       resolution: { type: "string", default: "480p" },
       duration: { type: "string", default: "5" },
+      audio: { type: "boolean", default: false },
+      "prompt-file": { type: "string" },
       "confirm-spend": { type: "boolean", default: false },
     },
   });
   if (!values.product || !values.models) {
-    out("usage: probe:video --product samples/<slug> --models <id,id> [--resolution 480p] [--duration 5] [--confirm-spend]");
+    out("usage: probe:video --product samples/<slug> --models <id,id> [--resolution 480p] [--duration 5] [--audio] [--prompt-file <file>] [--confirm-spend]");
     return 2;
   }
   const baseDir = deps.baseDir ?? backendRoot;
@@ -97,14 +101,20 @@ export async function main(argv: string[], deps: ProbeDeps = {}): Promise<number
   const product = await loadProduct(resolve(baseDir, values.product));
   const catalog = await listVideoModels(client);
 
-  const infos = modelIds.map((id) => assertSupported(catalog.find((m) => m.id === id), id, duration, resolution));
+  const audio = values.audio === true;
+  const infos = modelIds.map((id) => {
+    const info = assertSupported(catalog.find((m) => m.id === id), id, duration, resolution);
+    return audio ? assertAudioCapable(info) : info;
+  });
+  const promptOverride = values["prompt-file"] ? (await readFile(resolve(baseDir, values["prompt-file"]), "utf8")).trim() : undefined;
+  if (promptOverride === "") throw new Error(`${values["prompt-file"]} is empty`);
 
   if (!values["confirm-spend"]) {
     let total = 0;
     let known = true;
     for (const info of infos) {
-      const est = estimateCost(info, duration, resolution);
-      out(`${info.id}  ${duration}s @ ${resolution}  estimate ${est === null ? (isTokenPriced(info) ? "unknown (token-priced)" : "unknown") : "$" + est.toFixed(4)}`);
+      const est = estimateCost(info, duration, resolution, { audio });
+      out(`${info.id}  ${duration}s @ ${resolution}${audio ? " with audio" : ""}  estimate ${est === null ? (isTokenPriced(info) ? "unknown (token-priced)" : audio ? "unknown (no audio price)" : "unknown") : "$" + est.toFixed(4)}`);
       if (est === null) known = false;
       else total += est;
     }
@@ -114,7 +124,7 @@ export async function main(argv: string[], deps: ProbeDeps = {}): Promise<number
   }
 
   const imageDataUri = await imageToDataUri(product.imagePath);
-  const prompt = `A hand holds and demonstrates the product (${product.title}) in a bright, clean setting; the product stays exactly as in the image. Vertical video.`;
+  const prompt = promptOverride ?? `A hand holds and demonstrates the product (${product.title}) in a bright, clean setting; the product stays exactly as in the image. Vertical video.`;
   const ffprobe = deps.ffprobe ?? ffprobeInfo;
 
   const rows = await Promise.all(
@@ -126,7 +136,7 @@ export async function main(argv: string[], deps: ProbeDeps = {}): Promise<number
       try {
         const id = await submitVideo(
           client,
-          { model, prompt, imageDataUri, duration, resolution, aspectRatio: "9:16" },
+          { model, prompt, imageDataUri, duration, resolution, aspectRatio: "9:16", generateAudio: audio },
           log,
         );
         const st = await pollVideo(client, id, { intervalMs: deps.intervalMs, sleep: deps.sleep, log });
@@ -134,7 +144,7 @@ export async function main(argv: string[], deps: ProbeDeps = {}): Promise<number
         if (st.status !== "completed") return [model, String(st.cost), `${st.status}: ${st.error ?? ""}`, "-"];
         await downloadVideo(client, id, outPath, { log, cost: st.cost });
         const p = await ffprobe(outPath);
-        return [model, String(st.cost), `${p.duration} ${p.fps}fps ${p.size}`, outPath];
+        return [model, String(st.cost), `${p.duration} ${p.fps}fps ${p.size}${p.audio === undefined ? "" : p.audio ? " audio" : " no-audio"}`, outPath];
       } catch (e) {
         return [model, String(cost), `error: ${e instanceof Error ? e.message : String(e)}`, "-"];
       }

@@ -194,3 +194,63 @@ describe("probe main", () => {
     expect(lines.join("\n")).not.toContain(KEY);
   });
 });
+
+describe("audio", () => {
+  const veoLite = {
+    id: "google/veo-3.1-lite",
+    generate_audio: true,
+    supported_durations: [4, 6, 8],
+    pricing_skus: {
+      duration_seconds_with_audio: "0.08",
+      duration_seconds_with_audio_720p: "0.05",
+      duration_seconds_without_audio_720p: "0.03",
+    },
+  };
+  it("estimates the with-audio sku: veo-3.1-lite 720p 8s = $0.40; without audio uses the silent sku", () => {
+    expect(estimateCost(veoLite, 8, "720p", { audio: true })).toBeCloseTo(0.4);
+    expect(estimateCost(veoLite, 8, "1080p", { audio: true })).toBeCloseTo(0.64);
+    expect(estimateCost(veoLite, 8, "720p")).toBeCloseTo(0.24);
+  });
+  it("no with-audio sku -> unknown (null), never the non-audio rate", () => {
+    const grok = { id: "g", generate_audio: true, pricing_skus: { cents_per_video_output_second: "2" } };
+    expect(estimateCost(grok, 5, "480p", { audio: true })).toBeNull();
+    expect(estimateCost(grok, 5, "480p")).toBeCloseTo(0.1);
+    expect(estimateCost({ ...grok, generate_audio: false }, 5, "480p", { audio: true })).toBeNull();
+    expect(estimateCost({ id: "s", generate_audio: true, pricing_skus: { video_tokens: "0.1" } }, 5, "480p", { audio: true })).toBeNull();
+  });
+});
+
+describe("probe main --audio / --prompt-file", () => {
+  const veo = { id: "v/audio", generate_audio: true, supported_durations: [5], supported_resolutions: ["480p"], pricing_skus: { duration_seconds_with_audio: "0.1" } };
+  async function go(extra: string[], promptFile?: string) {
+    const base = await tmp();
+    const dir = join(base, "samples", "demo");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "product.json"), JSON.stringify({ title: "Demo", price: 1, details: "d" }));
+    await writeFile(join(dir, "1.jpg"), Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0]));
+    if (promptFile) await writeFile(join(base, "p.txt"), promptFile);
+    const { calls, fetchImpl } = fakeFetch((c) => {
+      if (c.url.endsWith("/videos/models")) return json({ data: [veo] });
+      if (c.method === "POST") return json({ id: "j1", status: "pending" }, 202);
+      if (c.url.includes("/content")) return new Response(new Uint8Array([9]));
+      return json({ id: "j1", status: "completed", usage: { cost: 0.5 } });
+    });
+    const lines: string[] = [];
+    await main(["--", "--product", "samples/demo", "--models", "v/audio", "--resolution", "480p", "--duration", "5", ...extra], {
+      env: { OPENROUTER_API_KEY: KEY }, fetchImpl, baseDir: base, runsDir: join(base, "runs"), out: (l) => lines.push(l),
+      ffprobe: async () => ({ duration: "5.00s", fps: "24.00", size: "720x1280", audio: true }), sleep: async () => {},
+    });
+    return { calls, lines };
+  }
+  it("--audio sends generate_audio:true and estimates the with-audio sku", async () => {
+    const dry = await go(["--audio"]);
+    expect(dry.lines.join("\n")).toContain("with audio  estimate $0.5000");
+    const r = await go(["--audio", "--confirm-spend"]);
+    expect(r.calls.find((c) => c.method === "POST")!.body).toMatchObject({ generate_audio: true });
+    expect(r.lines.join("\n")).toContain("audio |");
+  });
+  it("--prompt-file replaces the default prompt; no --audio keeps generate_audio:false", async () => {
+    const r = await go(["--prompt-file", "p.txt", "--confirm-spend"], "same prompt everywhere\n");
+    expect(r.calls.find((c) => c.method === "POST")!.body).toMatchObject({ prompt: "same prompt everywhere", generate_audio: false });
+  });
+});

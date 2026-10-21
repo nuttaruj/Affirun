@@ -28,6 +28,16 @@ export const CreativePlanSchema = z.object({
 
 export type CreativePlan = z.infer<typeof CreativePlanSchema>;
 
+/** Full mode: one video prompt that already carries the Thai voiceover line. */
+export const FullPlanSchema = z.object({
+  videoPrompt: z.string().min(1),
+  narration: z.string().min(1),
+  postCaption: z.string().min(1),
+  hashtags: z.array(z.string().min(1)),
+});
+
+export type FullPlan = z.infer<typeof FullPlanSchema>;
+
 type Json = Record<string, unknown>;
 
 /**
@@ -50,3 +60,5 @@ export function toStrictSchema(node: Json): Json {
 
 /** Derived from the zod schema so the two cannot drift. */
 export const creativePlanJsonSchema = toStrictSchema(z.toJSONSchema(CreativePlanSchema, { target: "draft-7" }) as Json);
+
+export const fullPlanJsonSchema = toStrictSchema(z.toJSONSchema(FullPlanSchema, { target: "draft-7" }) as Json);

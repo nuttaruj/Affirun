@@ -26,9 +26,13 @@ export interface ShotRecord extends StepRecord {
   failedJobIds: string[];
 }
 
+/** full: one video job whose audio comes from the model; compose: shots + TTS + ffmpeg. A job without `mode` is compose. */
+export type JobMode = "full" | "compose";
+
 export interface Job {
   version: 1;
   id: string;
+  mode?: JobMode;
   model: string;
   resolution: string;
   seconds: number;
@@ -39,10 +43,13 @@ export interface Job {
   shots: ShotRecord[];
   voice: StepRecord & { duration?: number };
   compose: StepRecord;
+  /** Full mode: what ffprobe found in final.mp4 (absent when ffprobe is unavailable). */
+  media?: { duration: number; hasAudio: boolean };
 }
 
 export interface JobKey {
   productDir: string;
+  mode?: JobMode;
   model: string;
   resolution: string;
   seconds: number;
@@ -52,7 +59,7 @@ export interface JobKey {
 /** Same product + model + resolution + length -> same job, so a double run reuses it. */
 export function jobIdFor(k: JobKey): string {
   return createHash("sha256")
-    .update([k.productDir, k.model, k.resolution, k.seconds, k.shotSeconds].join("\0"))
+    .update([k.productDir, ...(k.mode === "full" ? ["full"] : []), k.model, k.resolution, k.seconds, k.shotSeconds].join("\0"))
     .digest("hex")
     .slice(0, 12);
 }
@@ -63,6 +70,7 @@ export function newJob(id: string, k: Omit<JobKey, "productDir">): Job {
   return {
     version: 1,
     id,
+    mode: k.mode ?? "compose",
     model: k.model,
     resolution: k.resolution,
     seconds: k.seconds,
@@ -94,9 +102,10 @@ export async function loadJob(runsDir: string, id: string): Promise<Job | null> 
 
 /** A resume must use the stored job's parameters: shots from two models must never mix in one job. */
 export function assertJobMatches(job: Job, k: Omit<JobKey, "productDir">): void {
-  const diffs = (["model", "resolution", "seconds", "shotSeconds"] as const)
-    .filter((f) => job[f] !== k[f])
-    .map((f) => `${f}: stored ${job[f]}, requested ${k[f]}`);
+  const diffs = (["mode", "model", "resolution", "seconds", "shotSeconds"] as const)
+    .map((f) => [f, f === "mode" ? job.mode ?? "compose" : job[f], f === "mode" ? k.mode ?? "compose" : k[f]] as const)
+    .filter(([, stored, req]) => stored !== req)
+    .map(([f, stored, req]) => `${f}: stored ${stored}, requested ${req}`);
   if (diffs.length) throw new Error(`job ${job.id} parameter mismatch (${diffs.join("; ")}); use a new --job id or the stored values`);
 }
 

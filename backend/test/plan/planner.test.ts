@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import { createAttemptLog } from "../../src/cost.js";
 import { createClient, NetworkError } from "../../src/openrouter/http.js";
-import { planClip, PlanError } from "../../src/plan/planner.js";
+import { planClip, planFull, PlanError } from "../../src/plan/planner.js";
 import type { ProductInput } from "../../src/plan/schema.js";
 import valid from "../fixtures/plan-valid.json" with { type: "json" };
 
@@ -135,5 +135,44 @@ describe("planClip", () => {
     const { bodies, p2 } = run(valid, product, { targetSeconds: 11 });
     await expect(p2).rejects.toThrow(/whole multiple/);
     expect(bodies).toHaveLength(0);
+  });
+});
+
+describe("planFull", () => {
+  const narration = "ขวดน้ำเก็บอุณหภูมิ เปิดง่าย";
+  const good = {
+    videoPrompt: `Vertical 9:16, hands demonstrating the bottle, voiceover in Thai: "${narration}"`,
+    narration,
+    postCaption: "ขวดน้ำ",
+    hashtags: ["#ขวดน้ำ"],
+  };
+  const go = (content: unknown, o: Record<string, unknown> = {}) => {
+    const bodies: any[] = [];
+    const fetchImpl = (async (_u: string, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init!.body)));
+      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(content) } }], usage: { cost: 0.002 } }));
+    }) as typeof fetch;
+    return { bodies, p: planFull(createClient({ apiKey: KEY, fetchImpl }), product, [img], { seconds: 8, ...o }) };
+  };
+
+  it("returns the plan from exactly one call with the full_plan schema", async () => {
+    const { bodies, p } = go(good);
+    expect(await p).toEqual(good);
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0].response_format.json_schema.name).toBe("full_plan");
+    expect(bodies[0].messages[0].content).toContain("voiceover in Thai");
+  });
+
+  it("narration not quoted verbatim in videoPrompt -> PlanError", async () => {
+    await expect(go({ ...good, videoPrompt: "Vertical 9:16, hands demonstrating, voiceover in Thai" }).p).rejects.toThrow(PlanError);
+  });
+
+  it("narration present but not inside double quotes -> PlanError", async () => {
+    await expect(go({ ...good, videoPrompt: `hands, voiceover in Thai: ${narration}` }).p).rejects.toThrow(/double quotes/);
+  });
+
+  it("narration over budget (seconds x chars/s) -> PlanError", async () => {
+    const long = "ก".repeat(8 * 14 + 1);
+    await expect(go({ ...good, narration: long, videoPrompt: `voiceover in Thai: "${long}"` }).p).rejects.toThrow(/budget/);
   });
 });

@@ -5,9 +5,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { loadConfig } from "../src/config.js";
 import { createClient, type FetchLike } from "../src/openrouter/http.js";
-import { assertSupported, estimateCost, isTokenPriced, listVideoModels } from "../src/openrouter/video.js";
+import { assertAudioCapable, assertSupported, estimateCost, isTokenPriced, listVideoModels } from "../src/openrouter/video.js";
 import type { ProductInput } from "../src/plan/schema.js";
-import { assertJobMatches, JobLockedError, jobDir, jobIdFor, loadJob, lockHolder } from "../src/pipeline/job.js";
+import { assertJobMatches, JobLockedError, jobDir, jobIdFor, loadJob, lockHolder, type JobMode } from "../src/pipeline/job.js";
 import { costReport, runJob } from "../src/pipeline/run.js";
 
 const backendRoot = fileURLToPath(new URL("..", import.meta.url));
@@ -48,8 +48,9 @@ export async function main(argv: string[], deps: MakeClipDeps = {}): Promise<num
     options: {
       product: { type: "string" },
       model: { type: "string" },
-      resolution: { type: "string", default: "480p" },
-      seconds: { type: "string", default: "30" },
+      mode: { type: "string", default: "full" },
+      resolution: { type: "string" },
+      seconds: { type: "string" },
       "shot-seconds": { type: "string", default: "5" },
       job: { type: "string" },
       concurrency: { type: "string", default: "3" },
@@ -57,26 +58,31 @@ export async function main(argv: string[], deps: MakeClipDeps = {}): Promise<num
     },
   });
   if (!values.product || !values.model) {
-    out("usage: make:clip --product samples/<slug> --model <videoModel> [--resolution 480p] [--seconds 30] [--shot-seconds 5] [--job <id>] [--confirm-spend]");
+    out("usage: make:clip --product samples/<slug> --model <videoModel> [--mode full|compose] [--resolution 720p|480p] [--seconds 8|30] [--shot-seconds 5, compose only] [--job <id>] [--confirm-spend]");
     return 2;
   }
-  const seconds = Number(values.seconds);
-  const shotSeconds = Number(values["shot-seconds"]);
+  if (values.mode !== "full" && values.mode !== "compose") throw new Error(`bad --mode ${values.mode} (full or compose)`);
+  const mode: JobMode = values.mode;
+  const full = mode === "full";
+  const seconds = Number(values.seconds ?? (full ? "8" : "30"));
+  // Full mode is one clip, so the "shot" is the whole video.
+  const shotSeconds = full ? seconds : Number(values["shot-seconds"]);
   const concurrency = Number(values.concurrency);
-  const resolution = values.resolution as string;
+  const resolution = values.resolution ?? (full ? "720p" : "480p");
   const model = values.model;
-  if (!Number.isInteger(seconds) || !Number.isInteger(shotSeconds) || shotSeconds <= 0 || seconds < shotSeconds || seconds % shotSeconds !== 0) {
+  if (full && (!Number.isInteger(seconds) || seconds <= 0)) throw new Error(`bad --seconds ${values.seconds}`);
+  if (!full && (!Number.isInteger(seconds) || !Number.isInteger(shotSeconds) || shotSeconds <= 0 || seconds < shotSeconds || seconds % shotSeconds !== 0)) {
     throw new Error(`--seconds (${values.seconds}) must be a whole multiple of --shot-seconds (${values["shot-seconds"]})`);
   }
   if (!Number.isInteger(concurrency) || concurrency < 1) throw new Error(`bad --concurrency ${values.concurrency}`);
 
   const productDir = resolve(deps.baseDir ?? backendRoot, values.product);
   const runsDir = deps.runsDir ?? join(backendRoot, "runs");
-  const jobId = values.job ?? jobIdFor({ productDir, model, resolution, seconds, shotSeconds });
+  const jobId = values.job ?? jobIdFor({ productDir, mode, model, resolution, seconds, shotSeconds });
   const shots = seconds / shotSeconds;
 
   const existing = await loadJob(runsDir, jobId);
-  if (existing) assertJobMatches(existing, { model, resolution, seconds, shotSeconds });
+  if (existing) assertJobMatches(existing, { mode, model, resolution, seconds, shotSeconds });
   if (values["confirm-spend"]) {
     // Fail fast before any provider call; runJob's exclusive lock is the real guard.
     const holder = await lockHolder(runsDir, jobId);
@@ -95,7 +101,16 @@ export async function main(argv: string[], deps: MakeClipDeps = {}): Promise<num
   const { product, images } = await loadProduct(productDir);
   const catalog = await listVideoModels(client);
   const info = assertSupported(catalog.find((m) => m.id === model), model, shotSeconds, resolution);
+  if (full) assertAudioCapable(info);
 
+  if (!values["confirm-spend"] && full) {
+    const est = estimateCost(info, seconds, resolution, { audio: true });
+    out(`${model}  full mode 1 clip x ${seconds}s @ ${resolution} with audio  video estimate ${est === null ? (isTokenPriced(info) ? "unknown (token-priced)" : "unknown (no audio price)") : usd(est)}`);
+    out(`planner ~$${PLANNER_TTS_ESTIMATE.toFixed(2)} (estimate; no TTS in full mode)`);
+    out(`total estimate ${est === null ? "incomplete (>= " + usd(PLANNER_TTS_ESTIMATE) + ")" : usd(est + PLANNER_TTS_ESTIMATE)}`);
+    out(`job ${jobId}; no request sent; re-run with --confirm-spend to spend this`);
+    return 0;
+  }
   if (!values["confirm-spend"]) {
     const per = estimateCost(info, shotSeconds, resolution);
     const video = per === null ? null : per * shots;
@@ -112,6 +127,7 @@ export async function main(argv: string[], deps: MakeClipDeps = {}): Promise<num
       client,
       runsDir,
       jobId,
+      mode,
       product,
       images,
       model,
