@@ -1,5 +1,6 @@
 import { IDBFactory } from "fake-indexeddb";
 import { openDb } from "../../lib/db";
+import { NOW } from "../clock";
 import type { ClipDeps } from "../../lib/clip/run";
 import type { Product } from "../../lib/research/shopee";
 
@@ -19,7 +20,7 @@ export const product = (over: Partial<Product> = {}): Product => ({
   id: "shopee:1", platform: "shopee", itemId: "1", shopId: "9", title: "กระบอกน้ำ", priceTHB: 199, priceBeforeTHB: 299,
   commissionRate: 0.1, commissionTHB: 20, sold: 100, historicalSold: 500, stock: 10, rating: 4.8, ratingCount: 50,
   shopName: "ร้านทดสอบ", shopRating: 4.9, catId: 1, images: ["https://down-th.img.susercontent.com/file/a", "https://down-th.img.susercontent.com/file/b"],
-  productUrl: null, affiliateLink: null, isAdult: false, collectedAt: "2026-10-21T00:00:00Z", ...over,
+  productUrl: null, affiliateLink: null, isAdult: false, collectedAt: NOW.toISOString(), ...over,
 });
 
 export function planJson(n: number, narration = "สวัสดีครับ") {
@@ -39,6 +40,8 @@ export interface FakeOpts {
   /** Make GET /interactions/<id> throw a network error while this returns true. */
   getFails?: (id: string) => boolean;
   video?: (id: string) => unknown;
+  /** Answer GET /interactions/<id> with this HTTP status instead of the interaction. */
+  getStatus?: (id: string) => number | undefined;
 }
 
 export function fakeGemini(o: FakeOpts = {}) {
@@ -51,6 +54,8 @@ export function fakeGemini(o: FakeOpts = {}) {
     const method = init?.method ?? "GET";
     calls.push({ method, url, headers: { ...((init?.headers as Record<string, string>) ?? {}) }, body: init?.body ? JSON.parse(String(init.body)) : undefined });
     const u = new URL(url);
+    // Like the real API: a keyless request to the keyed host gets 401.
+    if (u.hostname === "generativelanguage.googleapis.com" && !(init?.headers as Record<string, string> | undefined)?.["x-goog-api-key"]) return new Response("unauthorized", { status: 401 });
     if (u.hostname.endsWith(".susercontent.com")) return new Response(PNG, { status: 200 });
     if (u.hostname === "storage.googleapis.com") return new Response(MP4, { status: 200 });
     if (u.hostname === "evil.example") return new Response(MP4, { status: 200 });
@@ -64,6 +69,8 @@ export function fakeGemini(o: FakeOpts = {}) {
     }
     const m = u.pathname.match(/\/interactions\/([^/]+)$/);
     if (method === "GET" && m) {
+      const gs = o.getStatus?.(m[1]!);
+      if (gs) return new Response(`denied ${KEY}`, { status: gs });
       if (o.getFails?.(m[1]!)) throw new TypeError("network down");
       return json(o.video?.(m[1]!) ?? { id: m[1], status: "completed", steps: [{ type: "model_output", content: [{ type: "video", data: MP4_B64 }] }], usage: { total_output_tokens: 57920 } });
     }
@@ -83,7 +90,7 @@ export async function setup(o: FakeOpts = {}, extra: Partial<ClipDeps> = {}) {
   const sleeps: number[] = [];
   const deps: ClipDeps = {
     db, apiKey: KEY, fetchImpl: fake.fetchImpl, sleep: async (ms) => void sleeps.push(ms),
-    newId: () => "job-1", now: () => new Date("2026-10-21T00:00:00Z"), intervalMs: 1, ...extra,
+    newId: () => "job-1", now: () => NOW, intervalMs: 1, ...extra,
   };
   return { db, fake, deps, sleeps };
 }

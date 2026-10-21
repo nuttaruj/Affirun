@@ -21,13 +21,21 @@ const VERSION = 1;
 export function openDb(name: string = DB_NAME, factory: IDBFactory = indexedDB): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = factory.open(name, VERSION);
-    req.onupgradeneeded = () => {
+    req.onupgradeneeded = (ev) => {
       const db = req.result;
-      db.createObjectStore("products", { keyPath: "id" });
-      db.createObjectStore("jobs", { keyPath: "id" });
-      db.createObjectStore("videos", { keyPath: "id" });
+      // Each step runs once, from the version the profile already has.
+      if (ev.oldVersion < 1) {
+        db.createObjectStore("products", { keyPath: "id" });
+        db.createObjectStore("jobs", { keyPath: "id" });
+        db.createObjectStore("videos", { keyPath: "id" });
+      }
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      // A newer panel is upgrading the schema: release this connection so it is not blocked.
+      db.onversionchange = () => db.close();
+      resolve(db);
+    };
     req.onerror = () => reject(req.error ?? new Error("open failed"));
   });
 }
@@ -53,6 +61,7 @@ export async function upsertProducts(db: IDBDatabase, products: Product[], now: 
   let added = 0;
   let updated = 0;
   const finished = done(tx);
+  finished.catch(() => undefined); // awaited below; this only stops an early rejection from being reported as unhandled
   try {
     for (const p of products) {
       const old = (await result(store.get(p.id))) as StoredProduct | undefined;

@@ -49,7 +49,7 @@ export function createGeminiChat(client: GeminiClient): GeminiChat {
         timeoutMs: req.timeoutMs ?? GEMINI_PLANNER_TIMEOUT_MS,
       });
       const parts = res.candidates?.[0]?.content?.parts ?? [];
-      const text = parts.filter((p) => p.thought !== true && typeof p.text === "string").map((p) => p.text as string).join("");
+      const text = parts.filter((p) => p && p.thought !== true && typeof p.text === "string").map((p) => p.text as string).join("");
       return { text, costUsd: chatCost(res.usageMetadata) };
     },
   };

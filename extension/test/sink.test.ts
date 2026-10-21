@@ -2,9 +2,9 @@ import { IDBFactory } from "fake-indexeddb";
 import { describe, expect, it, vi } from "vitest";
 import { listProducts, openDb, upsertProducts } from "../lib/db";
 import { createPageSink } from "../lib/sink";
+import { NOW } from "./clock";
 import fixture from "./fixtures/shopee-product-list.json" with { type: "json" };
 
-const NOW = new Date("2026-10-21T00:00:00Z");
 const list = fixture.data.list;
 
 describe("page sink", () => {
@@ -25,5 +25,6 @@ describe("page sink", () => {
     expect(await sink.push(3, list.slice(4, 6))).toBe(false);
     expect(save).toHaveBeenCalledTimes(2);
     expect(sink.result).toMatchObject({ saved: 2, pagesSaved: 1, failed: { page: 2 } });
+    expect((sink.result.failed?.error as Error).message).toBe("quota");
   });
 });

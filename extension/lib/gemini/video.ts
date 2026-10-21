@@ -1,5 +1,6 @@
 import type { InlineImage } from "./chat";
-import { HttpError, type GeminiClient } from "./http";
+import { pollUntilTerminal } from "../http/core";
+import type { GeminiClient } from "./http";
 
 export const OMNI_MODEL = "gemini-omni-1.1-flash";
 export const OMNI_MAX_SECONDS = 40;
@@ -50,18 +51,17 @@ function errorText(e: unknown): string | undefined {
 /** The last video in the model_output steps (an extended interaction returns the combined clip). */
 export function findVideo(i: Interaction): { data?: string; uri?: string } | null {
   let found: { data?: string; uri?: string } | null = null;
-  for (const step of i.steps ?? []) {
-    if (step.type !== "model_output") continue;
-    for (const c of step.content ?? []) {
-      if (c.type !== "video") continue;
+  if (!Array.isArray(i.steps)) return null;
+  for (const step of i.steps) {
+    if (!step || step.type !== "model_output" || !Array.isArray(step.content)) continue;
+    for (const c of step.content) {
+      if (!c || c.type !== "video") continue;
       if (typeof c.data === "string" && c.data) found = { data: c.data };
       else if (typeof c.uri === "string" && c.uri) found = { uri: c.uri };
     }
   }
   return found;
 }
-
-const isTransient = (e: unknown) => !(e instanceof HttpError) || e.status === 408 || e.status === 429 || e.status >= 500;
 
 export interface PollOptions {
   intervalMs?: number;
@@ -94,11 +94,11 @@ export function createGeminiVideo(client: GeminiClient): GeminiVideo {
   const format = { type: "video", aspect_ratio: ASPECT, resolution: RESOLUTION };
 
   const send = async (body: Record<string, unknown>): Promise<string> => {
-    const res = await client.json<Interaction>("POST", "/interactions", body);
+    const res = (await client.json<Interaction | null>("POST", "/interactions", body)) ?? {};
     if (typeof res.id !== "string" || !res.id) throw new Error("interactions response had no id");
     return res.id;
   };
-  const fetchInteraction = (id: string) => client.json<Interaction>("GET", `/interactions/${encodeURIComponent(id)}`);
+  const fetchInteraction = async (id: string): Promise<Interaction> => (await client.json<Interaction | null>("GET", `/interactions/${encodeURIComponent(id)}`)) ?? {};
 
   return {
     submit: (prompt, image) =>
@@ -126,40 +126,22 @@ export function createGeminiVideo(client: GeminiClient): GeminiVideo {
       }),
 
     async poll(id, o = {}) {
-      const interval = o.intervalMs ?? 10_000;
-      const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-      const timeout = o.timeoutMs ?? 30 * 60_000;
-      const start = Date.now();
-      let slept = 0;
-      const elapsed = () => Math.max(Date.now() - start, slept);
-      const wait = async (ms: number) => {
-        slept += ms;
-        await sleep(ms);
-      };
-      let errors = 0;
-      for (;;) {
-        let st: Interaction;
-        try {
-          st = await fetchInteraction(id);
-          errors = 0;
-        } catch (e) {
-          if (!isTransient(e)) throw e;
-          const delay = Math.min(Math.max(interval, 1000) * 2 ** errors, 60_000);
-          errors++;
-          if (elapsed() + delay > timeout) throw new Error(client.redact(`video ${id} poll kept failing until timeout: ${e instanceof Error ? e.message : String(e)}`));
-          await wait(delay);
-          continue;
-        }
-        const status = typeof st.status === "string" ? st.status : "unknown";
-        if (TERMINAL.includes(status)) {
-          const tokens = outputTokens(st);
-          const costUsd = status !== "completed" ? null : tokens !== null ? (tokens * OMNI_USD_PER_M_TOKENS) / 1e6 : estimateSeconds(SEGMENT_SECONDS);
-          const text = errorText(st.error);
-          return { status, error: text === undefined ? undefined : client.redact(text), costUsd };
-        }
-        if (elapsed() + interval > timeout) throw new Error(`video ${id} still ${status} after timeout`);
-        await wait(interval);
-      }
+      const statusOf = (st: Interaction) => (typeof st.status === "string" ? st.status : "unknown");
+      const st = await pollUntilTerminal({
+        fetchStatus: () => fetchInteraction(id),
+        isTerminal: (s) => TERMINAL.includes(statusOf(s)),
+        statusOf,
+        label: `video ${id}`,
+        redact: client.redact,
+        intervalMs: o.intervalMs ?? 10_000,
+        timeoutMs: o.timeoutMs ?? 30 * 60_000,
+        sleep: o.sleep,
+      });
+      const status = statusOf(st);
+      const tokens = outputTokens(st);
+      const costUsd = status !== "completed" ? null : tokens !== null ? (tokens * OMNI_USD_PER_M_TOKENS) / 1e6 : estimateSeconds(SEGMENT_SECONDS);
+      const text = errorText(st.error);
+      return { status, error: text === undefined ? undefined : client.redact(text), costUsd };
     },
 
     async fetchVideo(id) {

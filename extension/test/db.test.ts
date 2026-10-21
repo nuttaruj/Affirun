@@ -3,11 +3,9 @@ import { describe, expect, it } from "vitest";
 import { getJob, getVideo, listJobs, listProducts, markClipped, openDb, putJob, putVideo, upsertProducts } from "../lib/db";
 import { normalize } from "../lib/research/shopee";
 import { select } from "../lib/research/score";
+import { DAY, NOW, at } from "./clock";
 import fixture from "./fixtures/shopee-product-list.json" with { type: "json" };
 
-const NOW = new Date("2026-10-21T00:00:00Z");
-const DAY = 86_400_000;
-const at = (ms: number) => new Date(NOW.getTime() + ms);
 const { products } = normalize(fixture, NOW);
 
 describe("db", () => {
@@ -43,7 +41,7 @@ describe("db", () => {
     const f = new IDBFactory();
     const db = await openDb("t", f);
     const bad = [products[0]!, { ...products[1]!, id: Symbol("x") as unknown as string }];
-    await expect(upsertProducts(db, bad, NOW)).rejects.toBeDefined();
+    await expect(upsertProducts(db, bad, NOW)).rejects.toMatchObject({ name: "DataError" });
     expect(await listProducts(db)).toEqual([]);
   });
 

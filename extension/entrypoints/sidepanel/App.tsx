@@ -4,7 +4,22 @@ import { listProducts, openDb, upsertProducts } from "../../lib/db";
 import { CATEGORIES, STOP_TEXT, type CollectRequest, type CollectResponse, type PageMessage } from "../../lib/messages";
 import { select, type Ranked } from "../../lib/research/score";
 import { isShopeeImageUrl } from "../../lib/research/shopee";
-import { KEY_STORAGE_NOTE, getGeminiKey, setGeminiKey, testGeminiKey } from "../../lib/settings";
+import { createOpenRouterClient } from "../../lib/openrouter/http";
+import { estimateOpenRouter } from "../../lib/openrouter/estimate";
+import { listVideoModels, selectableDurations, selectableModels, type VideoModelInfo } from "../../lib/openrouter/video";
+import {
+  KEY_STORAGE_NOTE,
+  getGeminiKey,
+  getOpenRouterKey,
+  getOpenRouterModel,
+  getProvider,
+  setGeminiKey,
+  setOpenRouterKey,
+  setOpenRouterModel,
+  setProvider,
+  testGeminiKey,
+  type Provider,
+} from "../../lib/settings";
 import { createPageSink } from "../../lib/sink";
 import { CLIP_LENGTHS, confirmText, createClipController, fmtUsd, type ClipController } from "./clips";
 import type { Product } from "../../lib/research/shopee";
@@ -37,9 +52,19 @@ export function App() {
   const [, setTick] = useState(0);
   const [dialog, setDialog] = useState<{ product: Product; seconds: number } | null>(null);
   const clipsRef = useRef<ClipController | null>(null);
+  const [provider, setProviderState] = useState<Provider>("gemini");
+  const [orKey, setOrKey] = useState("");
+  const [orModel, setOrModel] = useState("");
+  const [catalog, setCatalog] = useState<VideoModelInfo[]>([]);
+  const [orStatus, setOrStatus] = useState("");
+  const orInfo = catalog.find((m) => m.id === orModel);
+  const orDurations = orInfo ? selectableDurations(orInfo) : [];
 
   useEffect(() => {
     void getGeminiKey().then(setKey);
+    void getProvider().then(setProviderState);
+    void getOpenRouterKey().then(setOrKey);
+    void getOpenRouterModel().then(setOrModel);
     const onMsg = (m: PageMessage, sender: chrome.runtime.MessageSender, sendResponse: (r: { ok: boolean }) => void) => {
       if (sender.id !== chrome.runtime.id || m?.type !== "affirun:page" || !sinkRef.current) return false;
       setStatus(`กำลังเก็บหน้า ${m.page}/${m.total} ...`);
@@ -58,6 +83,7 @@ export function App() {
       const c = createClipController({
         db,
         getKey: getGeminiKey,
+        getOpenRouter: async () => ({ provider: await getProvider(), key: await getOpenRouterKey(), model: await getOpenRouterModel() }),
         download: (o) => chrome.downloads.download(o),
         onChange: () => setTick((n) => n + 1),
       });
@@ -86,6 +112,47 @@ export function App() {
     const r = await testGeminiKey(geminiKey);
     setKeyStatus(r.ok ? "key ใช้งานได้" : r.error);
   };
+
+  const pickProvider = async (p: Provider) => {
+    setProviderState(p);
+    await setProvider(p);
+  };
+
+  const saveOrKey = async () => {
+    await setOpenRouterKey(orKey);
+    setOrStatus("บันทึก key แล้ว");
+  };
+
+  // The catalog is a GET; only models with an explicit audio flag and a known audio price are offered.
+  const loadModels = async () => {
+    setOrStatus("กำลังโหลดโมเดล ...");
+    try {
+      const models = selectableModels(await listVideoModels(createOpenRouterClient({ apiKey: orKey.trim() })));
+      setCatalog(models);
+      setOrStatus(models.length ? `พบ ${models.length} โมเดลที่รองรับเสียง` : "ไม่พบโมเดลที่รองรับเสียงและมีราคาชัดเจน");
+      if (orModel && !models.some((m) => m.id === orModel)) await pickModel("");
+    } catch {
+      setOrStatus("โหลดรายการโมเดลไม่สำเร็จ ตรวจ key และอินเทอร์เน็ต");
+    }
+  };
+
+  const pickModel = async (id: string) => {
+    setOrModel(id);
+    await setOpenRouterModel(id);
+  };
+
+  const autoLoaded = useRef(false);
+  useEffect(() => {
+    if (provider === "openrouter" && orKey.trim() && !autoLoaded.current) {
+      autoLoaded.current = true;
+      void loadModels();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [provider, orKey]);
+
+  const orReady =provider !== "openrouter" || (orModel !== "" && orDurations.length > 0);
+
+  const openDialog = (product: Product) => setDialog({ product, seconds: provider === "openrouter" ? (orDurations[0] ?? 0) : 20 });
 
   const run = async () => {
     setBusy(true);
@@ -135,7 +202,7 @@ export function App() {
   };
 
   const clips = clipsRef.current;
-  const est = dialog && clips ? clips.estimate(dialog.seconds) : null;
+  const est = dialog && clips ? (provider === "openrouter" ? estimateOpenRouter(orInfo, dialog.seconds) : clips.estimate(dialog.seconds)) : null;
 
   return (
     <main style={{ fontFamily: "sans-serif", padding: 8, fontSize: 13 }}>
@@ -150,6 +217,39 @@ export function App() {
         <p role="status" style={{ margin: 0 }}>
           {keyStatus}
         </p>
+        <p>
+          <label>
+            ผู้ให้บริการสร้างวิดีโอ{" "}
+            <select value={provider} onChange={(e) => void pickProvider(e.target.value as Provider)}>
+              <option value="gemini">Gemini</option>
+              <option value="openrouter">OpenRouter</option>
+            </select>
+          </label>
+        </p>
+        {provider === "openrouter" && (
+          <div>
+            <label>
+              OpenRouter API key <input type="password" autoComplete="off" value={orKey} onChange={(e) => setOrKey(e.target.value)} />
+            </label>{" "}
+            <button onClick={() => void saveOrKey()}>บันทึก</button> <button onClick={() => void loadModels()}>โหลดโมเดล</button>
+            <p>
+              <label>
+                โมเดลวิดีโอ (เฉพาะที่รองรับเสียง){" "}
+                <select value={orModel} onChange={(e) => void pickModel(e.target.value)}>
+                  <option value="">-- เลือก --</option>
+                  {catalog.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name ?? m.id}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </p>
+            <p role="status" style={{ margin: 0 }}>
+              {orStatus}
+            </p>
+          </div>
+        )}
       </fieldset>
       <p>
         <label>
@@ -207,7 +307,7 @@ export function App() {
                 <td>{r.product.commissionTHB === null ? "-" : `฿${r.product.commissionTHB.toFixed(0)}`}</td>
                 <td>{r.reason}</td>
                 <td>
-                  <button disabled={!clips || clips.isBusy(r.product.id)} onClick={() => setDialog({ product: r.product, seconds: 20 })}>
+                  <button disabled={!clips || !orReady || clips.isBusy(r.product.id)} onClick={() => openDialog(r.product)}>
                     สร้างคลิป
                   </button>
                   {clips?.views.get(r.product.id) && <ClipResultView c={clips} productId={r.product.id} link={r.product.affiliateLink} />}
@@ -217,6 +317,7 @@ export function App() {
           </tbody>
         </table>
       )}
+      {clips?.notice && <p role="status">{clips.notice}</p>}
       {clips && <p>ค่าใช้จ่ายรวมโดยประมาณ {fmtUsd(clips.totalCostUsd())}</p>}
       {dialog && est && (
         <div role="dialog" aria-label="ยืนยันสร้างคลิป" style={{ position: "fixed", inset: 8, background: "#fff", border: "1px solid #888", padding: 8, overflow: "auto" }}>
@@ -224,7 +325,7 @@ export function App() {
           <label>
             ความยาวที่ขอ{" "}
             <select value={dialog.seconds} onChange={(e) => setDialog({ ...dialog, seconds: Number(e.target.value) })}>
-              {CLIP_LENGTHS.map((n) => (
+              {(provider === "openrouter" ? orDurations : CLIP_LENGTHS).map((n) => (
                 <option key={n} value={n}>
                   {n} วินาที
                 </option>
@@ -269,10 +370,10 @@ function ClipResultView({ c, productId, link }: { c: ClipController; productId: 
       {v.blobUrl && (
         <>
           <button onClick={() => void c.copyCaption(productId, (t) => navigator.clipboard.writeText(t), link)}>คัดลอกแคปชัน</button>{" "}
-          <button onClick={() => void c.download(productId)}>ดาวน์โหลด</button>
+          <button onClick={() => void c.download(productId)}>ดาวน์โหลดซ้ำ</button>
         </>
       )}
-      {(v.phase === "done" || v.phase === "failed") && <button onClick={() => void c.remove(productId)}>ลบ</button>}
+      {(v.phase === "done" || v.phase === "failed" || v.phase === "needs_reconcile") && <button onClick={() => void c.remove(productId)}>ลบ</button>}
     </div>
   );
 }

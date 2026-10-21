@@ -1,12 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { select } from "../lib/research/score";
 import { isShopeeImageUrl, normalize, parseRate } from "../lib/research/shopee";
+import { DAY, NOW, at } from "./clock";
 import fixture from "./fixtures/shopee-product-list.json" with { type: "json" };
 
 // Same fixture and expectations as backend/test/research (clippedAt replaces exportedAt).
-const NOW = new Date("2026-10-21T00:00:00Z");
-const DAY = 86_400_000;
-const atOffset = (ms: number) => new Date(NOW.getTime() + ms);
+const atOffset = at;
 const byId = (id: string) => normalize(fixture, NOW).products.find((p) => p.id === id)!;
 
 describe("normalize", () => {

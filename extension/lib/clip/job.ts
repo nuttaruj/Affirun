@@ -1,7 +1,7 @@
 import type { Job } from "../db";
 import type { SegmentedPlan } from "../plan/schema";
 
-export type JobState = "planning" | "generating" | "done" | "failed" | "needs_reconcile";
+export type JobState = "planning" | "generating" | "done" | "failed" | "needs_reconcile" | "download_failed";
 export type SegmentStatus = "pending" | "submitting" | "submitted" | "completed" | "failed";
 
 export interface ClipSegment {
@@ -28,6 +28,14 @@ export interface ClipJob extends Job {
   reason?: string;
   /** Id of the VideoRecord (equals the job id) once done. */
   videoId?: string;
+  /** Absent = gemini. An openrouter job has one segment; its `interactionId` is the OpenRouter video job id. */
+  provider?: "openrouter";
+  /** OpenRouter video model id (never a key). */
+  model?: string;
+  /** The user deleted the clip: the row stays for the cost total but is no longer listed. */
+  dismissed?: boolean;
+  /** Set once the clip was saved to the Downloads folder by itself; a resume or reopen never downloads again. */
+  downloadedAt?: string;
 }
 
 export interface ClipProgress {

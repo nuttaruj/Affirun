@@ -2,7 +2,7 @@ import { collect } from "../lib/collector";
 import type { CollectRequest, CollectResponse, PageMessage, PageReply } from "../lib/messages";
 
 // Runs on the affiliate page with the owner's session. It never touches cookies or the API key;
-// each page of raw items goes to the side panel, which is the only part that talks to the backend.
+// each page of raw items goes to the side panel, which stores it in IndexedDB. There is no backend.
 export default defineContentScript({
   matches: ["https://affiliate.shopee.co.th/*"],
   main() {

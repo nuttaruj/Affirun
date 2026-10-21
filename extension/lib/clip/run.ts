@@ -1,20 +1,29 @@
 import { getJob, listJobs, listProducts, putJob, putVideo } from "../db";
-import { createGeminiChat, type InlineImage } from "../gemini/chat";
-import { createGeminiClient, HttpError, isRateLimit, isRejection, type GeminiClient } from "../gemini/http";
-import { createGeminiVideo, type GeminiVideo } from "../gemini/video";
+import { createGeminiChat, type GeminiChat, type InlineImage } from "../gemini/chat";
+import { createGeminiClient } from "../gemini/http";
+import { HttpError, errMsg, isRateLimit, isRejection } from "../http/core";
 import { fetchProductImages } from "../images";
+import { createOpenRouterChat } from "../openrouter/chat";
+import { estimateOpenRouter } from "../openrouter/estimate";
+import { createOpenRouterClient } from "../openrouter/http";
+import { listVideoModels, selectableDurations } from "../openrouter/video";
 import { planFull } from "../plan/planner";
+import { DEFAULT_MAX_THAI_CHARS_PER_SECOND } from "../plan/prompt";
 import type { ProductInput } from "../plan/schema";
 import type { Product } from "../research/shopee";
+import { geminiAdapter, openRouterAdapter, type Adapter } from "./adapters";
 import { PLANNER_USD_ESTIMATE, estimate } from "./cost";
 import { isClipJob, segmentsDone, totalCost, type ClipJob, type ClipProgress, type ClipResult } from "./job";
+import { RESUME_LOCK, itemLock, tryLock } from "./locks";
 
-/** Tries per send when Gemini answers 429 (nothing was created); not retried further in this run. */
+/** Tries per send when the provider answers 429 (nothing was created); not retried further in this run. */
 export const MAX_RATE_LIMIT_TRIES = 3;
+export const STORAGE_FAILED_REASON = "บันทึกวิดีโอไม่สำเร็จ (พื้นที่เต็ม?)";
+export const KEY_REJECTED_REASON = "key ไม่ถูกต้อง หมดสิทธิ์ หรือบัญชีไม่มีเครดิต — ตรวจแล้วกดทำต่อ";
 
 export interface ClipDeps {
   db: IDBDatabase;
-  /** Used only to build the header-only Gemini client; never written to the job. */
+  /** Gemini key: used only to build the header-only client; never written to the job. */
   apiKey: string;
   fetchImpl?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
@@ -25,6 +34,12 @@ export interface ClipDeps {
   pollTimeoutMs?: number;
   /** First 429 backoff; doubles per retry. Default 1000. */
   retryBaseMs?: number;
+  /** Provider for NEW clips; default gemini. Saved jobs resume with their own provider. */
+  provider?: "gemini" | "openrouter";
+  /** Header-only OpenRouter key, never written to a job. */
+  openrouterKey?: string;
+  /** OpenRouter video model id for new clips. */
+  openrouterModel?: string;
 }
 
 export interface ClipOptions {
@@ -33,15 +48,13 @@ export interface ClipOptions {
   confirm: boolean;
 }
 
-export type RefusalCode = "not_confirmed" | "bad_length" | "no_key";
+export type RefusalCode = "not_confirmed" | "bad_length" | "no_key" | "bad_model" | "busy" | "unfinished";
 export class ClipRefusedError extends Error {
   constructor(readonly code: RefusalCode, message: string) {
     super(message);
     this.name = "ClipRefusedError";
   }
 }
-
-const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** Facts only: a missing field is left out, never guessed. */
 export function toProductInput(p: Product): ProductInput {
@@ -55,25 +68,37 @@ export function toProductInput(p: Product): ProductInput {
 
 interface Ctx {
   deps: ClipDeps;
-  client: GeminiClient;
-  video: GeminiVideo;
+  ad: Adapter;
   sleep: (ms: number) => Promise<void>;
   images: () => Promise<InlineImage[]>;
 }
 
-function makeCtx(deps: ClipDeps, images: () => Promise<InlineImage[]>): Ctx {
-  const client = createGeminiClient({ apiKey: deps.apiKey, fetchImpl: deps.fetchImpl });
-  return { deps, client, video: createGeminiVideo(client), sleep: deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))), images };
+const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+function makeCtx(deps: ClipDeps, ad: Adapter, images: () => Promise<InlineImage[]>): Ctx {
+  return { deps, ad, sleep: deps.sleep ?? defaultSleep, images };
 }
 
-async function save(c: Ctx, job: ClipJob, message?: string): Promise<void> {
+const geminiClient = (deps: ClipDeps) => createGeminiClient({ apiKey: deps.apiKey, fetchImpl: deps.fetchImpl });
+const openRouterClient = (deps: ClipDeps) => createOpenRouterClient({ apiKey: deps.openrouterKey ?? "", fetchImpl: deps.fetchImpl });
+
+async function save(c: Pick<Ctx, "deps">, job: ClipJob, message?: string): Promise<void> {
   job.status = job.state;
   job.costUsd = totalCost(job);
   await putJob(c.deps.db, job);
   c.deps.onProgress?.({ jobId: job.id, state: job.state, segmentsDone: segmentsDone(job), segmentsTotal: job.segments.length, message });
 }
 
-async function result(c: Ctx, job: ClipJob, blob?: Blob): Promise<ClipResult> {
+/** After money was spent a storage error must not lose the in-memory state: the caller still gets the result and the cost. */
+async function softSave(c: Pick<Ctx, "deps">, job: ClipJob, message?: string): Promise<void> {
+  try {
+    await save(c, job, message);
+  } catch {
+    job.costUsd = totalCost(job);
+  }
+}
+
+function result(job: ClipJob, blob?: Blob): ClipResult {
   return {
     jobId: job.id,
     state: job.state,
@@ -89,29 +114,36 @@ async function result(c: Ctx, job: ClipJob, blob?: Blob): Promise<ClipResult> {
 /** Sends segment k; true = id saved. false = the job was settled or paused (recorded, nothing lost). */
 async function sendSegment(c: Ctx, job: ClipJob, k: number): Promise<boolean> {
   const seg = job.segments[k]!;
-  const plan = job.plan!;
+  const pre = await c.ad.preflight?.(job);
+  if (pre) {
+    job.reason = c.ad.redact(pre.reason);
+    if (pre.state === "failed") {
+      seg.status = "failed";
+      job.state = "failed";
+    }
+    await save(c, job, job.reason);
+    return false;
+  }
   seg.status = "submitting";
   await save(c, job, `segment ${k} submitting`);
   let first: InlineImage | undefined;
   if (k === 0) {
     try {
       first = (await c.images())[0];
+      if (!first) throw new Error("no product image");
     } catch (e) {
       // Nothing was sent yet.
       seg.status = "failed";
       job.state = "failed";
-      job.reason = c.client.redact(`segment 0: ${errMsg(e)}`);
+      job.reason = c.ad.redact(`segment 0: ${errMsg(e)}`);
       await save(c, job, job.reason);
       return false;
     }
   }
   for (let tries = 1; ; tries++) {
+    let id: string;
     try {
-      const prev = k > 0 ? job.segments[k - 1]!.interactionId! : undefined;
-      seg.interactionId = prev === undefined ? await c.video.submit(plan.segments[0]!.videoPrompt, first!) : await c.video.extend(prev, plan.segments[k]!.videoPrompt);
-      seg.status = "submitted";
-      await save(c, job, `segment ${k} submitted`);
-      return true;
+      id = await c.ad.submit(job, k, first);
     } catch (e) {
       if (isRateLimit(e)) {
         // 429: nothing was created. Back off; after the cap the job stays resumable.
@@ -120,26 +152,30 @@ async function sendSegment(c: Ctx, job: ClipJob, k: number): Promise<boolean> {
           continue;
         }
         seg.status = "pending";
-        job.reason = c.client.redact(`segment ${k}: rate limited (429) ${tries} times, resume later`);
+        job.reason = c.ad.redact(`segment ${k}: rate limited (429) ${tries} times, resume later`);
         await save(c, job, job.reason);
         return false;
       }
       if (isRejection(e)) {
         seg.status = "failed";
         job.state = "failed";
-        job.reason = c.client.redact(`segment ${k}: ${errMsg(e)}`);
+        job.reason = c.ad.redact(`segment ${k}: ${errMsg(e)}`);
       } else {
-        // 5xx / network / timeout after the request left: Gemini may have accepted it. Never resend on a guess.
+        // 5xx / network / timeout / an answer without an id: the provider may have accepted it. Never resend on a guess.
         job.state = "needs_reconcile";
-        job.reason = c.client.redact(`segment ${k} send may have reached Gemini: ${errMsg(e)}`);
+        job.reason = c.ad.redact(`segment ${k} send may have reached ${c.ad.name}: ${errMsg(e)}`);
       }
       await save(c, job, job.reason);
       return false;
     }
+    seg.interactionId = id;
+    seg.status = "submitted";
+    await softSave(c, job, `segment ${k} submitted`);
+    return true;
   }
 }
 
-/** Drives a job from its saved state to done / failed / needs_reconcile, or pauses it (still "generating"). */
+/** Drives a job from its saved state to done / failed / needs_reconcile, or pauses it (still "generating"). A saved id is polled, never resent. */
 async function advance(c: Ctx, job: ClipJob): Promise<ClipResult> {
   job.state = "generating";
   delete job.reason;
@@ -148,123 +184,194 @@ async function advance(c: Ctx, job: ClipJob): Promise<ClipResult> {
     if (seg.status === "completed") continue;
     if (seg.status === "failed") {
       job.state = "failed";
-      await save(c, job);
-      return result(c, job);
+      await softSave(c, job);
+      return result(job);
     }
     if (seg.interactionId === undefined) {
       if (seg.status === "submitting") {
         // The previous run died between "submitting" and the id: the send may have gone out.
         job.state = "needs_reconcile";
-        job.reason = `segment ${k}: a send was started but no interaction id was saved; check Gemini before resending`;
+        job.reason = `segment ${k}: a send was started but no id was saved; check ${c.ad.name} before resending`;
         await save(c, job, job.reason);
-        return result(c, job);
+        return result(job);
       }
-      if (!(await sendSegment(c, job, k))) return result(c, job);
+      if (!(await sendSegment(c, job, k))) return result(job);
     }
     const id = seg.interactionId!;
     try {
-      const st = await c.video.poll(id, { intervalMs: c.deps.intervalMs, timeoutMs: c.deps.pollTimeoutMs, sleep: c.sleep });
+      const st = await c.ad.poll(job, id, { intervalMs: c.deps.intervalMs, timeoutMs: c.deps.pollTimeoutMs, sleep: c.sleep });
       if (st.status !== "completed") {
         seg.status = "failed";
         job.state = "failed";
-        job.reason = `segment ${k} (${id}) ${st.status}${st.error ? `: ${st.error}` : ""}`;
-        await save(c, job, job.reason);
-        return result(c, job);
+        job.reason = c.ad.redact(`segment ${k} (${id}) ${st.status}${st.error ? `: ${st.error}` : ""}`);
+        await softSave(c, job, job.reason);
+        return result(job);
       }
       seg.status = "completed";
       seg.costUsd = st.costUsd ?? 0;
-      await save(c, job, `segment ${k} completed`);
+      await softSave(c, job, `segment ${k} completed`);
     } catch (e) {
-      job.reason = c.client.redact(`segment ${k} (${id}): ${errMsg(e)}`);
-      // A refusal on the status GET (4xx) will not heal; anything else may still be running, so the ids stay and a rerun polls.
-      if (e instanceof HttpError && isRejection(e)) {
+      job.reason = c.ad.redact(`segment ${k} (${id}): ${errMsg(e)}`);
+      if (e instanceof HttpError && (e.status === 401 || e.status === 403)) {
+        // The key was refused on the status GET: the paid job may still be running, so pause (ids kept) until the key is fixed.
+        job.reason = KEY_REJECTED_REASON;
+      } else if (isRejection(e)) {
+        // Any other 4xx will not heal; anything else may still be running, so the ids stay and a rerun polls.
         seg.status = "failed";
         job.state = "failed";
       }
-      await save(c, job, job.reason);
-      return result(c, job);
+      await softSave(c, job, job.reason);
+      return result(job);
     }
   }
   const last = job.segments[job.segments.length - 1]!;
   let blob: Blob;
   try {
-    blob = await c.video.fetchVideo(last.interactionId!);
+    blob = await c.ad.fetchVideo(last.interactionId!);
   } catch (e) {
-    job.reason = c.client.redact(`download: ${errMsg(e)}`);
-    await save(c, job, job.reason);
-    return result(c, job);
+    job.reason = c.ad.redact(`download: ${errMsg(e)}`);
+    await softSave(c, job, job.reason);
+    return result(job);
   }
-  await putVideo(c.deps.db, { id: job.id, jobId: job.id, blob, createdAt: (c.deps.now?.() ?? new Date()).toISOString() });
+  try {
+    await putVideo(c.deps.db, { id: job.id, jobId: job.id, blob, createdAt: (c.deps.now?.() ?? new Date()).toISOString() });
+  } catch {
+    // The video was paid for but cannot be kept: ids and cost stay, and a resume downloads and saves it again without regenerating.
+    job.state = "download_failed";
+    job.reason = STORAGE_FAILED_REASON;
+    await softSave(c, job, job.reason);
+    return result(job);
+  }
   job.videoId = job.id;
   job.state = "done";
-  await save(c, job, "done");
-  return result(c, job, blob);
+  await softSave(c, job, "done");
+  return result(job, blob);
 }
 
-/**
- * Makes one clip. Refuses with 0 requests unless `confirm === true` and the length is 1..40 s.
- * Saves the job after every step, so a crash at any point can be resumed with resumeJobs without a second send.
- */
-export async function runClip(product: Product, opts: ClipOptions, deps: ClipDeps): Promise<ClipResult> {
-  if (opts.confirm !== true) throw new ClipRefusedError("not_confirmed", "clip not confirmed: show the estimate and ask the user first");
-  const est = estimate(opts.seconds);
-  if (!est.allowed) throw new ClipRefusedError("bad_length", est.reason ?? "length not allowed");
-  if (!deps.apiKey) throw new ClipRefusedError("no_key", "no Gemini key set");
+interface NewJob {
+  seconds: number;
+  requestedSeconds: number;
+  segments: number;
+  provider?: "openrouter";
+  model?: string;
+}
 
-  const images = await fetchProductImages(product.images, deps.fetchImpl);
-  const c = makeCtx(deps, async () => images);
+/** Saves a "planning" job, plans once (nothing is spent on video yet if that fails), then advances it. */
+async function startJob(c: Ctx, product: Product, images: InlineImage[], n: NewJob, chat: GeminiChat, maxThaiCharsPerSecond?: number): Promise<ClipResult> {
   const job: ClipJob = {
-    id: deps.newId?.() ?? crypto.randomUUID(),
+    id: c.deps.newId?.() ?? crypto.randomUUID(),
     productId: product.id,
     itemId: product.itemId,
     status: "planning",
-    createdAt: (deps.now?.() ?? new Date()).toISOString(),
-    seconds: est.seconds,
-    requestedSeconds: est.requestedSeconds,
+    createdAt: (c.deps.now?.() ?? new Date()).toISOString(),
+    seconds: n.seconds,
+    requestedSeconds: n.requestedSeconds,
     state: "planning",
-    segments: Array.from({ length: est.segments }, () => ({ status: "pending" as const })),
+    segments: Array.from({ length: n.segments }, () => ({ status: "pending" as const })),
     costUsd: 0,
     costEstimated: true,
+    ...(n.provider ? { provider: n.provider, model: n.model } : {}),
   };
   await save(c, job, "planning");
   try {
-    const { plan, costUsd } = await planFull(createGeminiChat(c.client), toProductInput(product), images, { segments: est.segments });
+    const { plan, costUsd } = await planFull(chat, toProductInput(product), images, { segments: n.segments, ...(maxThaiCharsPerSecond ? { maxThaiCharsPerSecond } : {}) });
     job.plan = plan;
     job.plannerCostUsd = costUsd ?? PLANNER_USD_ESTIMATE;
   } catch (e) {
-    // Nothing was spent on video yet; the user can start again.
     job.state = "failed";
-    job.reason = c.client.redact(errMsg(e));
+    job.reason = c.ad.redact(errMsg(e));
     await save(c, job, job.reason);
-    return result(c, job);
+    return result(job);
   }
   return advance(c, job);
 }
 
-/** Picks up every job a closed or crashed panel left in "generating": polls saved ids, never resends a saved one. */
-export async function resumeJobs(deps: ClipDeps): Promise<ClipResult[]> {
-  const out: ClipResult[] = [];
-  const c = makeCtx(deps, async () => []);
-  for (const j of await listJobs(deps.db)) {
-    if (!isClipJob(j)) continue;
-    if (j.state === "planning") {
-      j.state = "failed";
-      j.reason = "interrupted while planning; nothing was sent to the video model, start again";
-      await save(c, j, j.reason);
-      out.push(await result(c, j));
-    } else if (j.state === "generating") {
-      // Only an unsent segment 0 needs the product pictures again.
-      const ctx: Ctx = {
-        ...c,
-        images: async () => {
-          const p = (await listProducts(deps.db)).find((x) => x.id === j.productId);
-          if (!p) throw new Error(`product ${j.productId} not found`);
-          return fetchProductImages(p.images, deps.fetchImpl);
-        },
-      };
-      const fresh = (await getJob(deps.db, j.id)) as ClipJob;
-      out.push(await advance(ctx, fresh));
-    }
+async function runGemini(product: Product, opts: ClipOptions, deps: ClipDeps): Promise<ClipResult> {
+  const est = estimate(opts.seconds);
+  if (!est.allowed) throw new ClipRefusedError("bad_length", est.reason ?? "length not allowed");
+  if (!deps.apiKey) throw new ClipRefusedError("no_key", "no Gemini key set");
+  const images = await fetchProductImages(product.images, deps.fetchImpl);
+  const client = geminiClient(deps);
+  const c = makeCtx(deps, geminiAdapter(client), async () => images);
+  return startJob(c, product, images, { seconds: est.seconds, requestedSeconds: est.requestedSeconds, segments: est.segments }, createGeminiChat(client));
+}
+
+async function runOpenRouter(product: Product, opts: ClipOptions, deps: ClipDeps): Promise<ClipResult> {
+  if (!deps.openrouterKey) throw new ClipRefusedError("no_key", "no OpenRouter key set");
+  const model = deps.openrouterModel ?? "";
+  const client = openRouterClient(deps);
+  // GET only: the catalog decides whether this model and length may be used before anything is posted.
+  const info = (await listVideoModels(client)).find((m) => m.id === model);
+  const est = estimateOpenRouter(info, opts.seconds);
+  if (!est.allowed) {
+    const modelOk = info !== undefined && selectableDurations(info).length > 0;
+    throw new ClipRefusedError(modelOk ? "bad_length" : "bad_model", est.reason ?? "not allowed");
   }
-  return out;
+  const images = await fetchProductImages(product.images, deps.fetchImpl);
+  const c = makeCtx(deps, openRouterAdapter(client), async () => images);
+  // The planner's narration budget scales with the real length (planFull assumes a 10 s base).
+  return startJob(c, product, images, { seconds: est.seconds, requestedSeconds: est.requestedSeconds, segments: 1, provider: "openrouter", model }, createOpenRouterChat(client), (DEFAULT_MAX_THAI_CHARS_PER_SECOND * est.seconds) / 10);
+}
+
+/**
+ * Makes one clip. Refuses with 0 requests unless `confirm === true` and the length is allowed.
+ * Holds the item's cross-window lock for the whole run, so a second panel cannot send the same item twice.
+ * Saves the job after every step, so a crash at any point can be resumed with resumeJobs without a second send.
+ */
+export async function runClip(product: Product, opts: ClipOptions, deps: ClipDeps): Promise<ClipResult> {
+  if (opts.confirm !== true) throw new ClipRefusedError("not_confirmed", "clip not confirmed: show the estimate and ask the user first");
+  const run = async () => {
+    // Inside the item lock: any window's unfinished job for this item (paused, interrupted, awaiting download or reconcile) blocks a new paid job.
+    const open = (await listJobs(deps.db)).find((j) => isClipJob(j) && j.itemId === product.itemId && !j.dismissed && ["planning", "generating", "download_failed", "needs_reconcile"].includes(j.state));
+    if (open) throw new ClipRefusedError("unfinished", "this item has an unfinished clip: resume or delete it first");
+    return deps.provider === "openrouter" ? runOpenRouter(product, opts, deps) : runGemini(product, opts, deps);
+  };
+  const r = await tryLock(itemLock(product.itemId), run);
+  if (!r.ran) throw new ClipRefusedError("busy", "this item is already being made in another window");
+  return r.value;
+}
+
+const providerOf = (j: ClipJob) => (j.provider === "openrouter" ? "OpenRouter" : "Gemini");
+
+/** Not saved: the job stays exactly as stored; the panel shows why it did not continue. */
+const untouched = (j: ClipJob, reason: string): ClipResult => ({ jobId: j.id, state: "generating", seconds: j.seconds, costUsd: j.costUsd, costEstimated: true, reason });
+
+/**
+ * Picks up every job a closed or crashed panel left in "generating": polls saved ids, never resends a saved one.
+ * One resume at a time across windows; each job also needs its item lock, so a job another window is running is left alone.
+ * A job whose provider key is missing is left untouched (a rejected status GET must not mark a paid job failed).
+ */
+export async function resumeJobs(deps: ClipDeps): Promise<ClipResult[]> {
+  const all = await tryLock(RESUME_LOCK, async () => {
+    const out: ClipResult[] = [];
+    for (const j of await listJobs(deps.db)) {
+      if (!isClipJob(j) || j.dismissed || (j.state !== "planning" && j.state !== "generating" && j.state !== "download_failed")) continue;
+      const orJob = j.provider === "openrouter";
+      if (j.state !== "planning" && !(orJob ? deps.openrouterKey : deps.apiKey)) {
+        out.push(untouched(j, `ต้องใส่ key ของ ${providerOf(j)} เพื่อทำต่อ`));
+        continue;
+      }
+      const one = await tryLock(itemLock(j.itemId), async (): Promise<ClipResult | null> => {
+        // Read inside the lock: another window may have settled it since the list was taken.
+        const fresh = (await getJob(deps.db, j.id)) as ClipJob;
+        const images = async () => {
+          const p = (await listProducts(deps.db)).find((x) => x.id === fresh.productId);
+          if (!p) throw new Error(`product ${fresh.productId} not found`);
+          return fetchProductImages(p.images, deps.fetchImpl);
+        };
+        const c = makeCtx(deps, orJob ? openRouterAdapter(openRouterClient(deps)) : geminiAdapter(geminiClient(deps)), images);
+        if (fresh.state === "planning") {
+          fresh.state = "failed";
+          fresh.reason = "interrupted while planning; nothing was sent to the video model, start again";
+          await save(c, fresh, fresh.reason);
+          return result(fresh);
+        }
+        return fresh.state === "generating" || fresh.state === "download_failed" ? advance(c, fresh) : null;
+      });
+      if (!one.ran) out.push(untouched(j, "กำลังทำงานอยู่ในหน้าต่างอื่น"));
+      else if (one.value) out.push(one.value);
+    }
+    return out;
+  });
+  return all.ran ? all.value : [];
 }

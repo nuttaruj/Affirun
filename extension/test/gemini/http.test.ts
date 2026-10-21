@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createGeminiClient, HttpError, NetworkError } from "../../lib/gemini/http";
 import { fetchImage } from "../../lib/images";
 import { parseSegmentedPlan } from "../../lib/plan/schema";
@@ -12,15 +12,61 @@ describe("gemini http", () => {
     expect(() => createGeminiClient({ apiKey: KEY, baseUrl: "http://generativelanguage.googleapis.com/v1" })).toThrow();
   });
 
-  it("caps redirects", async () => {
-    const f = (async () => res(302, { location: "https://storage.googleapis.com/x" })) as unknown as typeof fetch;
-    const c = createGeminiClient({ apiKey: KEY, fetchImpl: f });
-    await expect(c.bytesFromUri("https://storage.googleapis.com/x")).rejects.toBeInstanceOf(NetworkError);
+  const withUrl = (r: Response, url: string) => Object.defineProperty(r, "url", { value: url });
+
+  it("a keyed download follows redirects, and the key goes only on the first request to the key host", async () => {
+    const calls: { url: string; init: RequestInit }[] = [];
+    const f = (async (url: string, init: RequestInit) => {
+      calls.push({ url, init });
+      return withUrl(res(200, {}, "video"), "https://rr1---sn.googleusercontent.com/v.mp4");
+    }) as unknown as typeof fetch;
+    const uri = "https://generativelanguage.googleapis.com/download/v1beta/files/x:download?alt=media";
+    expect((await createGeminiClient({ apiKey: KEY, fetchImpl: f }).bytesFromUri(uri)).length).toBe(5);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.init.headers).toEqual({ "x-goog-api-key": KEY });
+    expect(calls[0]!.init).toMatchObject({ redirect: "follow", credentials: "omit" });
+    expect(calls[0]!.url).not.toContain(KEY);
   });
 
-  it("does not follow a redirect to http", async () => {
-    const f = (async () => res(302, { location: "http://storage.googleapis.com/x" })) as unknown as typeof fetch;
-    await expect(createGeminiClient({ apiKey: KEY, fetchImpl: f }).bytesFromUri("https://storage.googleapis.com/x")).rejects.toThrow(/non-https/);
+  it("a redirect that ends on a foreign host is rejected and the body is never read", async () => {
+    const r = withUrl(res(200, {}, "stolen"), "https://evil.example/v.mp4");
+    const read = vi.spyOn(r, "arrayBuffer");
+    const f = (async () => r) as unknown as typeof fetch;
+    await expect(createGeminiClient({ apiKey: KEY, fetchImpl: f }).bytesFromUri("https://generativelanguage.googleapis.com/download/x")).rejects.toThrow(/unexpected host \(evil.example\)/);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("an empty or unparsable final URL fails closed and the body is not read; other Google hosts are allowed", async () => {
+    for (const url of ["", "not a url"]) {
+      const r = withUrl(res(200, {}, "x"), url);
+      const read = vi.spyOn(r, "arrayBuffer");
+      await expect(createGeminiClient({ apiKey: KEY, fetchImpl: (async () => r) as unknown as typeof fetch }).bytesFromUri("https://generativelanguage.googleapis.com/x")).rejects.toThrow(/unexpected host \(unknown\)/);
+      expect(read).not.toHaveBeenCalled();
+    }
+    for (const url of ["https://storage.googleapis.com/v.mp4", "https://rr1.googleusercontent.com/v.mp4"]) {
+      const f = (async () => withUrl(res(200, {}, "video"), url)) as unknown as typeof fetch;
+      expect((await createGeminiClient({ apiKey: KEY, fetchImpl: f }).bytesFromUri("https://generativelanguage.googleapis.com/x")).length).toBe(5);
+    }
+  });
+
+  it("a keyless request to the keyed URL would get 401, and a network error or timeout is never retried keyless", async () => {
+    const calls: Record<string, string>[] = [];
+    const f401 = (async (_u: string, init: RequestInit) => (calls.push(init.headers as Record<string, string>), (init.headers as Record<string, string>)["x-goog-api-key"] ? withUrl(res(200, {}, "ok"), "https://generativelanguage.googleapis.com/x") : res(401))) as unknown as typeof fetch;
+    await createGeminiClient({ apiKey: KEY, fetchImpl: f401 }).bytesFromUri("https://generativelanguage.googleapis.com/x");
+    expect(calls.every((h) => h["x-goog-api-key"] === KEY)).toBe(true);
+    let n = 0;
+    const down = (async () => (n++, Promise.reject(new TypeError("timeout")))) as unknown as typeof fetch;
+    await expect(createGeminiClient({ apiKey: KEY, fetchImpl: down }).bytesFromUri("https://generativelanguage.googleapis.com/x")).rejects.toBeInstanceOf(NetworkError);
+    expect(n).toBe(1);
+    const f404 = (async () => res(404, {}, "gone")) as unknown as typeof fetch;
+    await expect(createGeminiClient({ apiKey: KEY, fetchImpl: f404 }).bytesFromUri("https://generativelanguage.googleapis.com/x")).rejects.toBeInstanceOf(HttpError);
+  });
+
+  it("the key goes only to generativelanguage.googleapis.com, not to other googleapis hosts", async () => {
+    const seen: Record<string, string>[] = [];
+    const f = (async (_u: string, init: RequestInit) => (seen.push(init.headers as Record<string, string>), res(200, {}, "x"))) as unknown as typeof fetch;
+    await createGeminiClient({ apiKey: KEY, fetchImpl: f }).bytesFromUri("https://storage.googleapis.com/v.mp4");
+    expect(seen).toEqual([{}]);
   });
 
   it("does not send the key to a non-google video uri", async () => {

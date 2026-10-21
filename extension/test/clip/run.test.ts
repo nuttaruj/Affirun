@@ -161,23 +161,44 @@ describe("runClip", () => {
     const a = await setup({ video: (id) => ({ id, status: "completed", steps: [{ type: "model_output", content: [{ type: "video", uri }] }] }) });
     const r = await runClip(product(), { seconds: 10, confirm: true }, a.deps);
     expect(r.blob?.size).toBe(MP4.length);
-    expect(a.fake.calls.find((c) => c.url === uri)?.headers["x-goog-api-key"]).toBe(KEY);
+    // Another googleapis host is not the key host: fetched keyless.
+    expect(a.fake.calls.find((c) => c.url === uri)?.headers["x-goog-api-key"]).toBeUndefined();
 
-    const hops: { url: string; key?: string }[] = [];
-    const b = await setup({ video: (id) => ({ id, status: "completed", steps: [{ type: "model_output", content: [{ type: "video", uri }] }] }) });
-    const inner = b.deps.fetchImpl!;
-    b.deps.fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
-      const url = String(input);
-      if (url === uri) {
-        hops.push({ url, key: (init?.headers as Record<string, string>)["x-goog-api-key"] });
-        return new Response(null, { status: 302, headers: { location: "https://evil.example/steal.mp4" } });
-      }
-      if (url.startsWith("https://evil.example")) hops.push({ url, key: (init?.headers as Record<string, string>)["x-goog-api-key"] });
-      return inner(input, init);
-    }) as typeof fetch;
-    const r2 = await runClip(product(), { seconds: 10, confirm: true }, b.deps);
-    expect(r2.state).toBe("done");
-    expect(hops).toEqual([{ url: uri, key: KEY }, { url: "https://evil.example/steal.mp4", key: undefined }]);
+    // On the key host the download carries the key and follows redirects; it must END on a Google host.
+    const keyUri = "https://generativelanguage.googleapis.com/download/v1beta/files/x:download?alt=media";
+    const via = (finalUrl: string) => async () => {
+      const hops: { redirect?: string; key?: string }[] = [];
+      const t = await setup({ video: (id) => ({ id, status: "completed", steps: [{ type: "model_output", content: [{ type: "video", uri: keyUri }] }] }) });
+      const inner = t.deps.fetchImpl!;
+      t.deps.fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+        if (String(input) === keyUri) {
+          hops.push({ redirect: init?.redirect, key: (init?.headers as Record<string, string>)["x-goog-api-key"] });
+          return Object.defineProperty(new Response(MP4, { status: 200 }), "url", { value: finalUrl });
+        }
+        return inner(input, init);
+      }) as typeof fetch;
+      return { t, hops, r: await runClip(product(), { seconds: 10, confirm: true }, t.deps) };
+    };
+    const ok = await via("https://rr2---sn.googleusercontent.com/v.mp4")();
+    expect(ok.r.state).toBe("done");
+    expect(ok.hops).toEqual([{ redirect: "follow", key: KEY }]);
+    expect(JSON.stringify(await getJob(ok.t.db, "job-1"))).not.toContain(KEY);
+
+    const bad = await via("https://evil.example/steal.mp4")();
+    expect(bad.r.state).toBe("generating");
+    expect(bad.r.blob).toBeUndefined();
+    expect(bad.r.reason).toContain("unexpected host");
+    expect(bad.hops).toHaveLength(1);
+  });
+
+  it("every request is cookie-less (credentials omit)", async () => {
+    const { deps } = await setup({ segments: 1 });
+    const seen: (RequestCredentials | undefined)[] = [];
+    const inner = deps.fetchImpl!;
+    deps.fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => (!String(input).includes("susercontent") && seen.push(init?.credentials), inner(input, init))) as typeof fetch;
+    await runClip(product(), { seconds: 10, confirm: true }, deps);
+    expect(seen.length).toBeGreaterThan(2);
+    expect(new Set(seen)).toEqual(new Set(["omit"]));
   });
 
   it("rejects a product image from another host without fetching it", async () => {

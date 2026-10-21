@@ -22,8 +22,8 @@ export function createPageSink(save: (products: Product[]) => Promise<unknown>, 
         result.skipped += skipped;
         result.pagesSaved++;
         return true;
-      } catch {
-        result.failed = { page, error: new Error("save failed") };
+      } catch (e) {
+        result.failed = { page, error: e instanceof Error ? e : new Error(String(e)) };
         return false;
       }
     },
