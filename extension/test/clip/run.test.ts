@@ -13,8 +13,10 @@ describe("estimate", () => {
     expect(e.usd).toBeCloseTo((20 * 5792 * 17.5) / 1e6 + 0.01, 6);
     expect(estimate(15)).toMatchObject({ seconds: 20, segments: 2 });
     expect(estimate(10)).toMatchObject({ seconds: 10, segments: 1 });
-    expect(estimate(40)).toMatchObject({ seconds: 40, segments: 4, allowed: true });
-    expect(estimate(41).allowed).toBe(false);
+    expect(estimate(30)).toMatchObject({ seconds: 30, segments: 3, allowed: true });
+    expect(estimate(40)).toMatchObject({ requestedSeconds: 40, seconds: 30, segments: 3, allowed: true });
+    expect(estimate(41)).toMatchObject({ seconds: 30, segments: 3, allowed: true });
+    expect(estimate(99)).toMatchObject({ seconds: 30, segments: 3, allowed: true });
     expect(estimate(0).allowed).toBe(false);
   });
 });
@@ -74,10 +76,19 @@ describe("runClip", () => {
     expect(fake.calls).toHaveLength(0);
   });
 
-  it("makes 0 requests for a length over 40 s (E6)", async () => {
+  it("a 40 s request runs 3 segments: no 4th video POST", async () => {
+    const { fake, deps } = await setup({ segments: 3 });
+    const r = await runClip(product(), { seconds: 40, confirm: true }, deps);
+    expect(r.state).toBe("done");
+    expect(r.seconds).toBe(30);
+    expect(fake.interactionPosts()).toHaveLength(3);
+  });
+
+  it("makes 0 requests for an invalid or non-positive length (E6)", async () => {
     const { db, fake, deps } = await setup();
-    await expect(runClip(product(), { seconds: 50, confirm: true }, deps)).rejects.toBeInstanceOf(ClipRefusedError);
-    await expect(runClip(product(), { seconds: 41, confirm: true }, deps)).rejects.toMatchObject({ code: "bad_length" });
+    await expect(runClip(product(), { seconds: 0, confirm: true }, deps)).rejects.toBeInstanceOf(ClipRefusedError);
+    await expect(runClip(product(), { seconds: NaN, confirm: true }, deps)).rejects.toMatchObject({ code: "bad_length" });
+    await expect(runClip(product(), { seconds: -10, confirm: true }, deps)).rejects.toMatchObject({ code: "bad_length" });
     expect(fake.calls).toHaveLength(0);
     expect(await getJob(db, "job-1")).toBeUndefined();
   });

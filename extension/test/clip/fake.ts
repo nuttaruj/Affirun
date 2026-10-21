@@ -29,8 +29,7 @@ export const FILL = "กระบอกน้ำใบนี้ใช้งา�
 /** Different lines of the same size: a later segment never says what an earlier one said. */
 export const FILL2 = "ฝาปิดแน่นไม่หกเลอะตัวแก้วทนทานไม่แตกง่ายมีหลายสีให้เลือกตามใจชอบราคาไม่แพงสั่งวันนี้ได้ของไวใช้ได้นานแน่นอน";
 export const FILL3 = "ดีไซน์เรียบหรูถือถนัดมือน้ำหนักเบาจุน้ำได้เยอะพอสำหรับทั้งวันเหมาะเป็นของขวัญให้คนที่คุณรักได้เลยทีเดียว";
-export const FILL4 = "ใครชอบออกกำลังกายหรือเดินทางไกลต้องมีไว้ติดตัวเพราะช่วยให้ดื่มน้ำเย็นชื่นใจตลอดวันโดยไม่ต้องหาซื้อใหม่";
-const LINES = [FILL, FILL2, FILL3, FILL4];
+const LINES = [FILL, FILL2, FILL3];
 
 /** Segment 0 says `narration`; every later segment gets its own distinct line. */
 export function planJson(n: number, narration = FILL) {

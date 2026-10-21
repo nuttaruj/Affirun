@@ -55,7 +55,7 @@ export type Character =
   | { type: "thai_person"; gender: Gender; age: Age }
   | { type: "animal_3d"; kind: AnimalKind };
 
-export const CLIP_SECONDS = [10, 20, 30, 40] as const;
+export const CLIP_SECONDS = [10, 20, 30] as const;
 /** Caps on the user's lists: they are sent in every planner prompt, so they cost tokens. */
 export const MAX_LIST_ENTRIES = 50;
 export const MAX_ENTRY_CHARS = 40;

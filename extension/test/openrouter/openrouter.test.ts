@@ -8,6 +8,18 @@ import { estimateCost, listVideoModels, selectableDurations, selectableModels } 
 import { MP4, product } from "../clip/fake";
 import { CATALOG, OR_KEY, setupOr } from "./fake";
 
+describe("30 s maximum on OpenRouter", () => {
+  const long = { id: "m/long", generate_audio: true, supported_durations: [5, 30, 40, 60], pricing_skus: { duration_seconds_with_audio: 0.1 } };
+  it("durations over 30 are not selectable", () => {
+    expect(selectableDurations(long)).toEqual([5, 30]);
+    expect(selectableModels([{ ...long, supported_durations: [40, 60] }])).toEqual([]);
+  });
+  it("a 40 s request is estimated as 30 s", () => {
+    expect(estimateOpenRouter(long, 40)).toMatchObject({ requestedSeconds: 40, seconds: 30, allowed: true });
+    expect(estimateOpenRouter({ ...long, supported_durations: [5, 40] }, 40).allowed).toBe(false);
+  });
+});
+
 describe("catalog helpers", () => {
   it("only explicit-audio models with a known audio price are selectable (grok null flag and no audio sku are not)", () => {
     expect(selectableModels(CATALOG).map((m) => m.id)).toEqual(["good/audio", "x/str"]);

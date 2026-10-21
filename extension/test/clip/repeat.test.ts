@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { runClip } from "../../lib/clip/run";
 import { REPEAT_RUN, longestShared, ownTerms } from "../../lib/plan/planner";
 import { graphemeLen } from "../../lib/plan/schema";
-import { FILL, FILL2, FILL3, FILL4, planJson, product, setup } from "./fake";
+import { FILL, FILL2, FILL3, planJson, product, setup } from "./fake";
 
 const userOf = (c: { body: unknown }) => (c.body as { contents: { parts: { text: string }[] }[] }).contents[0]!.parts[0]!.text;
 const systemOf = (c: { body: unknown }) => (c.body as { systemInstruction: { parts: { text: string }[] } }).systemInstruction.parts[0]!.text;
@@ -24,7 +24,7 @@ const consonants = (n: number) => [..."กขคงจฉชซญดตถท�
 
 describe("longestShared (visible characters)", () => {
   it("fixtures: the default lines share no sentence", () => {
-    const l = [FILL, FILL2, FILL3, FILL4];
+    const l = [FILL, FILL2, FILL3];
     for (const a of l) for (const b of l) if (a !== b) expect(longestShared(a, b)).toBeLessThan(REPEAT_RUN);
   });
 

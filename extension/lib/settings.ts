@@ -1,3 +1,4 @@
+import { capSeconds } from "./plan/planner";
 import { isObj, len } from "./plan/schema";
 import {
   AGES,
@@ -115,12 +116,17 @@ export function cleanClipDefaults(v: unknown): ClipDefaults {
     scene: oneOf(o.scene, [...SCENES.map((s) => s.id), RANDOM], d.scene),
     tone: oneOf(o.tone, [...TONES.map((t) => t.id), RANDOM], d.tone),
     text: oneOf(o.text, [...TEXT_STYLES.map((t) => t.id), RANDOM], d.text),
-    seconds: (CLIP_SECONDS as readonly unknown[]).includes(o.seconds) ? (o.seconds as number) : d.seconds,
+    seconds: seconds(o.seconds, d.seconds),
     character: cleanCharacter(o.character),
     banned: strings(o.banned),
     pronunciations: pairs,
   };
 }
+
+const seconds = (v: unknown, dflt: number) => {
+  const s = typeof v === "number" ? capSeconds(v) : v;
+  return (CLIP_SECONDS as readonly unknown[]).includes(s) ? (s as number) : dflt;
+};
 
 export async function getClipDefaults(area: Area = chrome.storage.local): Promise<ClipDefaults> {
   return cleanClipDefaults((await area.get(CLIP_DEFAULTS_FIELD))[CLIP_DEFAULTS_FIELD]);

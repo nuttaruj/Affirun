@@ -13,8 +13,10 @@ export class PlanError extends Error {
 
 export const DEFAULT_BASE_SECONDS = 10;
 export const DEFAULT_EXTEND_SECONDS = 10;
-/** Omni cannot build a clip longer than this, extensions included. */
-export const MAX_CLIP_SECONDS = 40;
+/** The longest clip the app makes: 3 segments. */
+export const MAX_CLIP_SECONDS = 30;
+/** Any length above the maximum (an old stored 40, say) runs as the maximum: capping can only lower the spend. Invalid values pass through for the callers to refuse. */
+export const capSeconds = (s: number) => Math.min(s, MAX_CLIP_SECONDS);
 
 /** 1 + ceil((seconds - base) / extend); a video no longer than the base is one clip. */
 export function segmentCount(seconds: number): number {

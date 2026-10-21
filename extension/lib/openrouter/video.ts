@@ -1,4 +1,5 @@
 import { pollUntilTerminal } from "../http/core";
+import { MAX_CLIP_SECONDS } from "../plan/planner";
 import type { OpenRouterClient } from "./http";
 
 export const TERMINAL = ["completed", "failed", "cancelled", "expired"] as const;
@@ -53,6 +54,7 @@ export function unsupportedReason(info: VideoModelInfo | undefined, model: strin
   if (!info) return `model ${model} is not in /videos/models`;
   if (!canGenerateAudio(info)) return `${info.id} cannot generate audio (generate_audio is ${String(info.generate_audio)} in /videos/models)`;
   if (!info.supported_durations || info.supported_durations.length === 0) return `${info.id} lists no supported durations`;
+  if (duration > MAX_CLIP_SECONDS) return `${info.id}: ${duration}s is over the ${MAX_CLIP_SECONDS}s maximum`;
   if (!info.supported_durations.includes(duration)) return `${info.id} does not support duration ${duration}s (supported: ${info.supported_durations.join(", ")})`;
   if (estimateCost(info, duration, pickResolution(info)) === null) return `${info.id} has no audio price for ${duration}s, cost unknown`;
   return null;

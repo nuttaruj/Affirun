@@ -11,7 +11,7 @@ import { resolveStyle } from "../../lib/style/resolve";
 import { ClipRefusedError, recoverJobs as engineRecover, resumeJobs as engineResume, runClip as engineRun, type ClipDeps } from "../../lib/clip/run";
 import type { Product } from "../../lib/research/shopee";
 
-export const CLIP_LENGTHS = [10, 20, 30, 40] as const;
+export const CLIP_LENGTHS = [10, 20, 30] as const;
 
 export type ClipPhase = "running" | "resuming" | "paused" | "done" | "failed" | "needs_reconcile";
 
@@ -333,7 +333,7 @@ export function createClipController(env: ClipEnv) {
           ? e.code === "no_key"
             ? provider === "openrouter" ? "ยังไม่ได้ตั้ง OpenRouter API key" : "ยังไม่ได้ตั้ง Gemini API key"
             : e.code === "bad_length"
-              ? provider === "openrouter" ? "โมเดลนี้ไม่รองรับความยาวที่เลือก" : "ความยาวไม่ถูกต้อง (1-40 วินาที)"
+              ? provider === "openrouter" ? "โมเดลนี้ไม่รองรับความยาวที่เลือก" : "ความยาวไม่ถูกต้อง (1-30 วินาที)"
               : e.code === "bad_model"
                 ? "โมเดลวิดีโอที่เลือกใช้ไม่ได้ (ต้องรองรับเสียงและมีราคา) เลือกใหม่ในตั้งค่า"
                 : e.code === "busy"

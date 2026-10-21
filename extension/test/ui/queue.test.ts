@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { BAD_LENGTH_TEXT, SKIP_NO_PRODUCT_TEXT, SKIP_OPEN_JOB_TEXT, createClipController, type ClipEnv } from "../../entrypoints/sidepanel/clips";
+import { BAD_LENGTH_TEXT, CLIP_LENGTHS, SKIP_NO_PRODUCT_TEXT, SKIP_OPEN_JOB_TEXT, createClipController, type ClipEnv } from "../../entrypoints/sidepanel/clips";
 import type { ClipJob } from "../../lib/clip/job";
 import { runClip as engineRun } from "../../lib/clip/run";
 import { clearProducts, getJob, putJob, putVideo, upsertProducts } from "../../lib/db";
@@ -159,6 +159,22 @@ describe("queue in the controller (fake fetch, no paid call)", () => {
     await c.mount();
     await c.startQueue(ids(3).map((i) => ({ productId: `shopee:${i}` })), { ...D, seconds: 20 });
     expect(runClip.mock.calls.map((a) => a[1].seconds)).toEqual([30, 30, 30]);
+  });
+
+  it("a raw stored queue asking for 40 s is kept and runs as 30 s: 3 video POSTs", async () => {
+    const w = await world(1, undefined, { segments: 3 });
+    w.m.clipQueue = { items: [{ productId: "shopee:1" }], defaults: { ...D, seconds: 40 } };
+    const { c, runClip } = w.make();
+    await c.mount();
+    await c.resumeQueue();
+    expect(runClip).toHaveBeenCalledTimes(1);
+    expect(runClip.mock.calls[0]![1].seconds).toBe(30);
+    expect(w.fake.interactionPosts()).toHaveLength(3);
+    expect(await getJob(w.db, "job-1")).toMatchObject({ state: "done", seconds: 30 });
+  });
+
+  it("CLIP_LENGTHS does not offer 40", () => {
+    expect([...CLIP_LENGTHS]).toEqual([10, 20, 30]);
   });
 
   it.each([

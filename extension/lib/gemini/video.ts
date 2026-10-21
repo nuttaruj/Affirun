@@ -3,7 +3,6 @@ import { pollUntilTerminal } from "../http/core";
 import type { GeminiClient } from "./http";
 
 export const OMNI_MODEL = "gemini-omni-1.1-flash";
-export const OMNI_MAX_SECONDS = 40;
 /** Rate card used when a response carries no usage: ~5,792 output tokens per second at $17.50 per million. */
 export const OMNI_TOKENS_PER_SECOND = 5792;
 export const OMNI_USD_PER_M_TOKENS = 17.5;

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { NARRATION_FLOOR_RATIO, NARRATION_FLOOR_RATIO_LONG, segmentBudget, segmentFloor, segmentTarget, segmentedSystemPrompt, userText } from "../lib/plan/prompt";
 import { OVERLAY_CALLOUT_MAX, OVERLAY_TITLE_MAX, graphemeLen, parseSegmentedPlan, segmentedPlanJsonSchema } from "../lib/plan/schema";
-import { ANIMAL_KINDS, DEFAULT_CLIP_DEFAULTS, GENDERS, AGES, SCENES, TEXT_STYLES, TONES, type Character, type ClipDefaults, type ResolvedStyle } from "../lib/style/catalog";
+import { ANIMAL_KINDS, CLIP_SECONDS, DEFAULT_CLIP_DEFAULTS, GENDERS, AGES, SCENES, TEXT_STYLES, TONES, type Character, type ClipDefaults, type ResolvedStyle } from "../lib/style/catalog";
 import { characterText, handsText, resolveStyle, styleProblem } from "../lib/style/resolve";
 import { CLIP_DEFAULTS_FIELD, cleanClipDefaults, getClipDefaults, setClipDefaults } from "../lib/settings";
 
@@ -207,6 +207,16 @@ describe("clip defaults storage", () => {
     await setClipDefaults(d, area);
     expect(Object.keys(data)).toEqual([CLIP_DEFAULTS_FIELD]);
     expect(await getClipDefaults(area)).toEqual(d);
+  });
+
+  it("offers 10 / 20 / 30 only; a stored 40 (or more) reads as 30", async () => {
+    expect(CLIP_SECONDS).toEqual([10, 20, 30]);
+    for (const s of [10, 20, 30]) expect(cleanClipDefaults({ seconds: s }).seconds).toBe(s);
+    for (const s of [40, 100]) expect(cleanClipDefaults({ seconds: s }).seconds).toBe(30);
+    expect(cleanClipDefaults({ seconds: 7 }).seconds).toBe(10);
+    const { area } = store();
+    await area!.set({ [CLIP_DEFAULTS_FIELD]: { seconds: 40 } });
+    expect((await getClipDefaults(area)).seconds).toBe(30);
   });
 
   it("caps the lists at 50 entries and 40 characters", () => {
