@@ -26,9 +26,17 @@ export const product = (over: Partial<Product> = {}): Product => ({
 /** Thai filler of 104 characters: inside the 10 s narration window (84..140) with room for a short head. */
 export const FILL = "กระบอกน้ำใบนี้ใช้งานง่ายมากเก็บความเย็นได้นานพกพาสะดวกใส่กระเป๋าได้สบายล้างทำความสะอาดง่ายเหมาะกับทุกวัน";
 
+/** Different lines of the same size: a later segment never says what an earlier one said. */
+export const FILL2 = "ฝาปิดแน่นไม่หกเลอะตัวแก้วทนทานไม่แตกง่ายมีหลายสีให้เลือกตามใจชอบราคาไม่แพงสั่งวันนี้ได้ของไวใช้ได้นานแน่นอน";
+export const FILL3 = "ดีไซน์เรียบหรูถือถนัดมือน้ำหนักเบาจุน้ำได้เยอะพอสำหรับทั้งวันเหมาะเป็นของขวัญให้คนที่คุณรักได้เลยทีเดียว";
+export const FILL4 = "ใครชอบออกกำลังกายหรือเดินทางไกลต้องมีไว้ติดตัวเพราะช่วยให้ดื่มน้ำเย็นชื่นใจตลอดวันโดยไม่ต้องหาซื้อใหม่";
+const LINES = [FILL, FILL2, FILL3, FILL4];
+
+/** Segment 0 says `narration`; every later segment gets its own distinct line. */
 export function planJson(n: number, narration = FILL) {
+  const line = (k: number) => (k === 0 ? narration : LINES[k % LINES.length]!);
   return {
-    segments: Array.from({ length: n }, (_, k) => ({ videoPrompt: `${k ? "Continue the same scene. " : "Vertical 9:16 scene. "}voiceover in Thai "${narration}"`, narration })),
+    segments: Array.from({ length: n }, (_, k) => ({ videoPrompt: `${k ? "Continue the same scene. " : "Vertical 9:16 scene. "}voiceover in Thai "${line(k)}"`, narration: line(k) })),
     postCaption: "คำบรรยายโพสต์",
     hashtags: ["#รีวิว"],
     overlay: { title: "กระบอกน้ำ", callouts: ["เก็บความเย็น", "พกพาง่าย"] },

@@ -59,7 +59,8 @@ export const segmentedPlanJsonSchema = {
 export const len = (s: string) => [...s].length;
 const graphemes = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function" ? new Intl.Segmenter("th", { granularity: "grapheme" }) : null;
 /** Visible characters: a Thai vowel or tone mark counts with its letter. The unit of the overlay limits. Falls back to code points without Intl.Segmenter. */
-export const graphemeLen = (s: string) => (graphemes ? [...graphemes.segment(s)].length : Array.from(s).length);
+export const splitGraphemes = (s: string): string[] => (graphemes ? [...graphemes.segment(s)].map((g) => g.segment) : Array.from(s));
+export const graphemeLen = (s: string) => splitGraphemes(s).length;
 /** An overlay with no text left: there is nothing to render. */
 export const overlayIsEmpty = (o: Overlay) => o.title.trim() === "" && o.callouts.length === 0;
 export const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);

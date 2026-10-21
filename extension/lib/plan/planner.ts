@@ -2,7 +2,7 @@ import type { GeminiChat, InlineImage } from "../gemini/chat";
 import { LEGACY_STYLE, type ResolvedStyle } from "../style/catalog";
 import { sceneCharacterText } from "../style/resolve";
 import { DEFAULT_MAX_THAI_CHARS_PER_SECOND, bannedOf, segmentBudget, segmentFloor, segmentedSystemPrompt, tableOf, tableText, userText } from "./prompt";
-import { len, parseSegmentedPlan, segmentedPlanJsonSchema, type ProductInput, type SegmentedPlan } from "./schema";
+import { graphemeLen, len, parseSegmentedPlan, splitGraphemes, segmentedPlanJsonSchema, type ProductInput, type SegmentedPlan } from "./schema";
 
 export class PlanError extends Error {
   constructor(readonly reason: string) {
@@ -23,14 +23,55 @@ export function segmentCount(seconds: number): number {
 /** The length the model really produces: 10 + (segments - 1) x 10. */
 export const realSeconds = (segments: number) => DEFAULT_BASE_SECONDS + (segments - 1) * DEFAULT_EXTEND_SECONDS;
 
-export type ContentProblem = "banned" | "latin" | "pronunciation" | "short" | "long";
+export type ContentProblem = "banned" | "latin" | "pronunciation" | "short" | "long" | "repeat";
 export const CONTENT_REASON: Record<ContentProblem, string> = {
   banned: "มีคำต้องห้ามในบท",
   latin: "บทยังมีคำภาษาอังกฤษ",
   pronunciation: "บทไม่ใช้คำอ่านตามตาราง",
   short: "บทสั้นเกินไป",
   long: "บทยาวเกินไป",
+  repeat: "บทซ้ำกันระหว่างช่วง",
 };
+
+/** A run of this many visible characters (graphemes) shared by two segments' lines is the same sentence said twice (about 2 s of speech). A shared phrase under it (a short call to action) is allowed. */
+export const REPEAT_RUN = 20;
+/** Private-use code points: each product / brand term is replaced by its own one, so the same term matches itself across texts but counts for nothing in a run's length. */
+const PLACEHOLDER_BASE = 0xe000;
+const isPlaceholder = (g: string) => g.length === 1 && g.charCodeAt(0) >= PLACEHOLDER_BASE && g.charCodeAt(0) < PLACEHOLDER_BASE + 0x400;
+/** Canonical form of Thai text: NFC, with a decomposed sara am (U+0E4D U+0E32, which NFC leaves alone) joined to U+0E33. */
+const norm = (s: string) => s.normalize("NFC").replaceAll("\u0e4d\u0e32", "\u0e33");
+/** Normalised text with the given terms removed, as visible characters without spaces and punctuation. */
+const lettersWithout = (s: string, terms: string[]): string[] => {
+  let t = norm(s);
+  terms.forEach((w, i) => {
+    t = t.split(w).join(String.fromCharCode(PLACEHOLDER_BASE + (i % 0x400)));
+  });
+  return splitGraphemes(t.replace(/[\s\p{P}\p{S}]+/gu, ""));
+};
+/** The product title and brand, whole and as words: the user's own names may legitimately be said in every segment. */
+export function ownTerms(product: ProductInput): string[] {
+  const names = [product.title, product.brandSpelling ?? ""].map((n) => norm(n).trim());
+  const words = names.flatMap((n) => n.split(/[\s\p{P}\p{S}]+/u));
+  return [...new Set([...names, ...words])].filter((w) => graphemeLen(w) >= 4).sort((x, y) => y.length - x.length);
+}
+/** Length in visible characters of the longest run both texts contain (spaces and punctuation ignored; a `terms` match bridges a run but adds nothing to its length). */
+export function longestShared(a: string, b: string, terms: string[] = []): number {
+  const x = lettersWithout(a, terms);
+  const y = lettersWithout(b, terms);
+  let best = 0;
+  let prev = new Array<number>(y.length + 1).fill(0);
+  for (let i = 1; i <= x.length; i++) {
+    const cur = new Array<number>(y.length + 1).fill(0);
+    for (let j = 1; j <= y.length; j++) {
+      if (x[i - 1] === y[j - 1]) {
+        cur[j] = prev[j - 1]! + (isPlaceholder(x[i - 1]!) ? 0 : 1);
+        if (cur[j]! > best) best = cur[j]!;
+      }
+    }
+    prev = cur;
+  }
+  return best;
+}
 
 /**
  * A well-formed plan whose words break the style rules. Every failed check is listed (`problems`, in a fixed order; the first gives the reason).
@@ -57,7 +98,7 @@ function unspoken(narration: string, table: { written: string; spoken: string }[
 }
 
 /** Runs every content check; returns the problems found (none = fine) with one feedback text for all of them. */
-function contentProblems(plan: SegmentedPlan, style: ResolvedStyle, sp: Parameters<typeof segmentFloor>[1]): { problems: ContentProblem[]; feedback: string } {
+function contentProblems(plan: SegmentedPlan, product: ProductInput, style: ResolvedStyle, sp: Parameters<typeof segmentFloor>[1]): { problems: ContentProblem[]; feedback: string } {
   const problems: ContentProblem[] = [];
   const notes: string[] = [];
   const add = (p: ContentProblem, note: string) => {
@@ -79,6 +120,18 @@ function contentProblems(plan: SegmentedPlan, style: ResolvedStyle, sp: Paramete
   if (short.length) add("short", `narration is too short to fill its time (${short.join("; ")}). Allowed range: ${ranges}. Never repeat a sentence to fill time.`);
   const long = plan.segments.flatMap((s, k) => (len(s.narration) > segmentBudget(k, sp) ? [`segment ${k} has ${len(s.narration)}`] : []));
   if (long.length) add("long", `narration is too long for its time (${long.join("; ")}). Allowed range: ${ranges}.`);
+  // The video model speaks what it is shown in quotes, so a line that also sits in another segment (as narration or inside that segment's prompt) is spoken twice.
+  const again: string[] = [];
+  const terms = ownTerms(product);
+  plan.segments.forEach((s, k) => {
+    const own = s.videoPrompt.split(`"${s.narration}"`).join(" ");
+    plan.segments.forEach((o, j) => {
+      if (j === k) return;
+      if (j > k && longestShared(s.narration, o.narration, terms) >= REPEAT_RUN) again.push(`segments ${k} and ${j} have the same sentence in narration`);
+      if (longestShared(own, o.narration, terms) >= REPEAT_RUN) again.push(`the videoPrompt of segment ${k} contains the line of segment ${j}`);
+    });
+  });
+  if (again.length) add("repeat", `a sentence would be spoken more than once (${again.join("; ")}). Every segment's narration must be new content, and a videoPrompt may quote only its own segment's line. Never copy a line from another segment, not even to forbid it.`);
   if (problems.length && table.length) notes.push(`Pronunciation table (written -> spoken): ${tableText(table)}.`);
   if (problems.length && banned.length) notes.push(`Banned words: ${JSON.stringify(banned)}.`);
   return { problems, feedback: notes.join(" ") };
@@ -136,7 +189,7 @@ export async function planFull(
   });
   const style = opts.style ?? LEGACY_STYLE;
   if (!plan.overlay && style.text !== "none") throw new PlanError("schema violation: overlay is missing");
-  const found = contentProblems(plan, style, sp);
+  const found = contentProblems(plan, product, style, sp);
   if (found.problems.length) throw new PlanContentError(found.problems, found.feedback, costUsd);
   // The code, not the model, guarantees the same character words in every clip (empty for studio and for no character).
   const who = sceneCharacterText(style.scene, style.character);
