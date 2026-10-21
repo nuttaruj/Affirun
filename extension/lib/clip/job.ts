@@ -44,6 +44,8 @@ export interface ClipProgress {
   segmentsDone: number;
   segmentsTotal: number;
   message?: string;
+  /** User-facing line that replaces the stage text while it is set (e.g. the planner is being retried). */
+  notice?: string;
 }
 
 export interface ClipResult {

@@ -6,14 +6,15 @@ const MAX_ERROR_TEXT = 500;
 export type FetchLike = typeof fetch;
 
 export class HttpError extends Error {
-  constructor(readonly status: number, readonly body: string, message: string) {
+  constructor(readonly status: number, readonly body: string, message: string, readonly retryAfterMs?: number) {
     super(message);
     this.name = "HttpError";
   }
 }
 /** The request never produced an HTTP answer: the provider may or may not have acted on it. */
 export class NetworkError extends Error {
-  constructor(message: string) {
+  /** The request ran into its own timeout: it may have been processed, so it is not a fast failure. */
+  constructor(message: string, readonly timeout = false) {
     super(message);
     this.name = "NetworkError";
   }
@@ -24,6 +25,17 @@ export const isRejection = (e: unknown) => e instanceof HttpError && e.status >=
 export const isRateLimit = (e: unknown) => e instanceof HttpError && e.status === 429;
 /** Worth retrying while a paid job may still be running: network, timeout, 408, 429, 5xx. */
 export const isTransient = (e: unknown) => !(e instanceof HttpError) || e.status === 408 || e.status === 429 || e.status >= 500;
+/** AbortSignal.timeout rejects with a DOMException named TimeoutError. */
+const isTimeoutError = (e: unknown) => e instanceof Error && e.name === "TimeoutError";
+
+/** `Retry-After` as ms: delta-seconds or an HTTP date; undefined when absent or unreadable. */
+export function parseRetryAfter(v: string | null, now: number = Date.now()): number | undefined {
+  if (!v) return undefined;
+  const t = v.trim();
+  if (/^\d+(\.\d+)?$/.test(t)) return Math.round(Number(t) * 1000);
+  const d = Date.parse(t);
+  return Number.isNaN(d) ? undefined : Math.max(0, d - now);
+}
 export const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export interface HttpOptions {
@@ -69,11 +81,11 @@ export function createHttp(opts: HttpOptions): Http {
     try {
       res = await doFetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(timeout), redirect, credentials: "omit" });
     } catch (e) {
-      throw new NetworkError(redact(`${method} ${label} failed: ${errMsg(e)}`));
+      throw new NetworkError(redact(`${method} ${label} failed: ${errMsg(e)}`), isTimeoutError(e));
     }
     if (!res.ok) {
       const text = redact(await res.text().catch(() => "")).slice(0, MAX_ERROR_TEXT);
-      throw new HttpError(res.status, text, `${method} ${label} -> HTTP ${res.status}: ${text}`);
+      throw new HttpError(res.status, text, `${method} ${label} -> HTTP ${res.status}: ${text}`, parseRetryAfter(res.headers?.get("retry-after") ?? null));
     }
     return res;
   }
@@ -82,7 +94,7 @@ export function createHttp(opts: HttpOptions): Http {
     try {
       return await read();
     } catch (e) {
-      throw new NetworkError(redact(`${label} body unreadable: ${errMsg(e)}`));
+      throw new NetworkError(redact(`${label} body unreadable: ${errMsg(e)}`), isTimeoutError(e));
     }
   };
 

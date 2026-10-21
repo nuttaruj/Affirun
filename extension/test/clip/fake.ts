@@ -37,6 +37,12 @@ export interface FakeOpts {
   /** Map a POST /interactions call number (1-based) to a status to answer instead of success. */
   postStatus?: (n: number) => number | undefined;
   postBody?: string;
+  /** Map a :generateContent call number (1-based) to a status to answer instead of success. */
+  plannerStatus?: (n: number) => number | undefined;
+  plannerHeaders?: Record<string, string>;
+  /** Make a :generateContent call (1-based) throw instead of answering: "network" = fetch rejects, "timeout" = AbortSignal.timeout fired. */
+  plannerThrow?: (n: number) => "network" | "timeout" | undefined;
+  plannerBody?: string;
   /** Make GET /interactions/<id> throw a network error while this returns true. */
   getFails?: (id: string) => boolean;
   video?: (id: string) => unknown;
@@ -47,6 +53,7 @@ export interface FakeOpts {
 export function fakeGemini(o: FakeOpts = {}) {
   const calls: Call[] = [];
   let posts = 0;
+  let plannerCalls = 0;
   const json = (v: unknown, status = 200, headers: Record<string, string> = {}) =>
     new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json", ...headers } });
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -59,6 +66,14 @@ export function fakeGemini(o: FakeOpts = {}) {
     if (u.hostname.endsWith(".susercontent.com")) return new Response(PNG, { status: 200 });
     if (u.hostname === "storage.googleapis.com") return new Response(MP4, { status: 200 });
     if (u.hostname === "evil.example") return new Response(MP4, { status: 200 });
+    if (u.pathname.endsWith(":generateContent")) {
+      const n = ++plannerCalls;
+      const th = o.plannerThrow?.(n);
+      if (th === "network") throw new TypeError("network down");
+      if (th === "timeout") throw new DOMException("The operation timed out.", "TimeoutError");
+      const ps = o.plannerStatus?.(n);
+      if (ps) return new Response(o.plannerBody ?? `{"error":{"code":${ps},"message":"This model is currently experiencing high demand... ${KEY}","status":"UNAVAILABLE"}}`, { status: ps, headers: o.plannerHeaders });
+    }
     if (u.pathname.endsWith(":generateContent"))
       return json({ candidates: [{ content: { parts: [{ text: JSON.stringify(o.plan ?? planJson(o.segments ?? 1)) }] } }], usageMetadata: { promptTokenCount: 1000, candidatesTokenCount: 500 } });
     if (method === "POST" && u.pathname.endsWith("/interactions")) {
@@ -80,6 +95,7 @@ export function fakeGemini(o: FakeOpts = {}) {
     fetchImpl,
     calls,
     interactionPosts: () => calls.filter((c) => c.method === "POST" && c.url.endsWith("/interactions")),
+    plannerPosts: () => calls.filter((c) => c.method === "POST" && c.url.includes(":generateContent")),
     posts: () => calls.filter((c) => c.method === "POST"),
   };
 }

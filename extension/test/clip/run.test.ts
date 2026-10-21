@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { estimate } from "../../lib/clip/cost";
 import type { ClipJob, ClipProgress } from "../../lib/clip/job";
 import { ClipRefusedError, resumeJobs, runClip } from "../../lib/clip/run";
+import { parseRetryAfter } from "../../lib/http/core";
 import { getJob, getVideo, putJob, upsertProducts } from "../../lib/db";
 import { KEY, MP4, planJson, product, setup } from "./fake";
 
@@ -215,5 +216,129 @@ describe("runClip", () => {
     const gen = fake.posts()[0]!.body as any;
     expect(gen.contents[0].parts.filter((p: any) => p.inlineData)).toHaveLength(4);
     expect(gen.contents[0].parts[1].inlineData.mimeType).toBe("image/png");
+  });
+});
+
+describe("planner retry", () => {
+  it("503, 503, 200: succeeds with 3 planner POSTs, 0 video POSTs before the success, backoff 2s,5s, progress notices", async () => {
+    const { fake, deps, sleeps } = await setup({ plannerStatus: (n) => (n <= 2 ? 503 : undefined) });
+    const events: ClipProgress[] = [];
+    let videoPostsAtPlan = -1;
+    const r = await runClip(product(), { seconds: 10, confirm: true }, { ...deps, onProgress: (p) => {
+      events.push(p);
+      if (p.state === "generating" && videoPostsAtPlan < 0) videoPostsAtPlan = fake.interactionPosts().length;
+    } });
+    expect(r.state).toBe("done");
+    expect(fake.plannerPosts()).toHaveLength(3);
+    expect(videoPostsAtPlan).toBe(0);
+    expect(fake.posts().slice(0, 3).map((c) => c.url.includes(":generateContent"))).toEqual([true, true, true]);
+    expect(fake.interactionPosts()).toHaveLength(1);
+    expect(sleeps.slice(0, 2)).toEqual([2000, 5000]);
+    expect(events.filter((e) => e.notice).map((e) => e.notice)).toEqual(["Gemini ไม่ว่างชั่วคราว กำลังลองใหม่ (1/3)…", "Gemini ไม่ว่างชั่วคราว กำลังลองใหม่ (2/3)…"]);
+  });
+
+  it("4x 503: failed with the Thai message, exactly 4 planner POSTs, 0 video POSTs, no raw body, no key", async () => {
+    const { db, fake, deps, sleeps } = await setup({ plannerStatus: () => 503 });
+    const r = await runClip(product(), { seconds: 10, confirm: true }, deps);
+    expect(r.state).toBe("failed");
+    expect(r.reason).toBe("Gemini ไม่ว่างชั่วคราว (503) ยังไม่เสียเงินค่าวิดีโอ ลองกดสร้างคลิปอีกครั้งภายหลัง");
+    expect(fake.plannerPosts()).toHaveLength(4);
+    expect(fake.interactionPosts()).toHaveLength(0);
+    expect(sleeps).toEqual([2000, 5000, 10_000]);
+    const saved = JSON.stringify(await getJob(db, "job-1"));
+    expect(saved).not.toContain(KEY);
+    expect(saved).not.toContain("high demand");
+  });
+
+  it("Retry-After is honoured and capped at 30 s", async () => {
+    const a = await setup({ plannerStatus: (n) => (n === 1 ? 429 : undefined), plannerHeaders: { "retry-after": "7" } });
+    expect((await runClip(product(), { seconds: 10, confirm: true }, a.deps)).state).toBe("done");
+    expect(a.sleeps[0]).toBe(7000);
+    const b = await setup({ plannerStatus: (n) => (n === 1 ? 503 : undefined), plannerHeaders: { "retry-after": "999" } });
+    expect((await runClip(product(), { seconds: 10, confirm: true }, b.deps)).state).toBe("done");
+    expect(b.sleeps[0]).toBe(30_000);
+  });
+
+  it("400: no retry, failed, Thai text with the status, no raw body", async () => {
+    const { fake, deps, sleeps } = await setup({ plannerStatus: () => 400 });
+    const r = await runClip(product(), { seconds: 10, confirm: true }, deps);
+    expect(r.state).toBe("failed");
+    expect(fake.plannerPosts()).toHaveLength(1);
+    expect(fake.interactionPosts()).toHaveLength(0);
+    expect(sleeps).toEqual([]);
+    expect(r.reason).toContain("(400)");
+    expect(r.reason).not.toContain("high demand");
+  });
+
+  it("a bad plan (schema violation) is never retried", async () => {
+    const { fake, deps } = await setup({ plan: { nope: 1 } });
+    const r = await runClip(product(), { seconds: 10, confirm: true }, deps);
+    expect(r.state).toBe("failed");
+    expect(fake.plannerPosts()).toHaveLength(1);
+  });
+
+  it("video POST 503 is still needs_reconcile with 1 POST (no retry on the paid send)", async () => {
+    const { fake, deps } = await setup({ postStatus: () => 503 });
+    const r = await runClip(product(), { seconds: 10, confirm: true }, deps);
+    expect(r.state).toBe("needs_reconcile");
+    expect(fake.interactionPosts()).toHaveLength(1);
+    expect(fake.plannerPosts()).toHaveLength(1);
+  });
+
+  it("fetch throws twice, then 200: succeeds with 3 planner POSTs and 0 video POSTs before the success; the notice clears", async () => {
+    const { fake, deps, sleeps } = await setup({ plannerThrow: (n) => (n <= 2 ? "network" : undefined) });
+    const events: ClipProgress[] = [];
+    let videoPostsAtGenerating = -1;
+    const r = await runClip(product(), { seconds: 10, confirm: true }, { ...deps, onProgress: (p) => {
+      events.push(p);
+      if (p.state === "generating" && videoPostsAtGenerating < 0) videoPostsAtGenerating = fake.interactionPosts().length;
+    } });
+    expect(r.state).toBe("done");
+    expect(fake.plannerPosts()).toHaveLength(3);
+    expect(videoPostsAtGenerating).toBe(0);
+    expect(sleeps.slice(0, 2)).toEqual([2000, 5000]);
+    const i = events.findLastIndex((e) => e.notice);
+    expect(i).toBeGreaterThanOrEqual(0);
+    expect(events.slice(i + 1).length).toBeGreaterThan(0);
+    expect(events.slice(i + 1).every((e) => e.notice === undefined)).toBe(true);
+    expect(events[i]!.notice).toBe("Gemini ไม่ว่างชั่วคราว กำลังลองใหม่ (2/3)…");
+  });
+
+  it("planner timeout: not retried, 1 planner POST, 0 video POSTs, Thai timeout message", async () => {
+    const { fake, deps, sleeps } = await setup({ plannerThrow: () => "timeout" });
+    const r = await runClip(product(), { seconds: 10, confirm: true }, deps);
+    expect(r.state).toBe("failed");
+    expect(r.reason).toBe("Gemini ตอบช้าเกินเวลา ยังไม่เสียเงินค่าวิดีโอ ลองใหม่ภายหลัง");
+    expect(fake.plannerPosts()).toHaveLength(1);
+    expect(fake.interactionPosts()).toHaveLength(0);
+    expect(sleeps).toEqual([]);
+  });
+
+  it("quota-exhausted 429: not retried, quota message; a per-minute 429 is retried", async () => {
+    const quota = `{"error":{"code":429,"message":"You exceeded your current quota, check your plan and billing. daily limit","status":"RESOURCE_EXHAUSTED"}}`;
+    const a = await setup({ plannerStatus: () => 429, plannerBody: quota });
+    const r = await runClip(product(), { seconds: 10, confirm: true }, a.deps);
+    expect(r.state).toBe("failed");
+    expect(r.reason).toBe("โควตา Gemini เต็ม (429) ลองใหม่ภายหลังหรือเช็ค billing");
+    expect(a.fake.plannerPosts()).toHaveLength(1);
+    expect(a.sleeps).toEqual([]);
+    const perMin = `{"error":{"code":429,"message":"quota exceeded for metric per minute","status":"RESOURCE_EXHAUSTED"}}`;
+    const b = await setup({ plannerStatus: (n) => (n === 1 ? 429 : undefined), plannerBody: perMin });
+    expect((await runClip(product(), { seconds: 10, confirm: true }, b.deps)).state).toBe("done");
+    expect(b.fake.plannerPosts()).toHaveLength(2);
+    const c = await setup({ plannerStatus: (n) => (n === 1 ? 429 : undefined), plannerBody: `{"error":{"status":"RESOURCE_EXHAUSTED","message":"plain"}}` });
+    expect((await runClip(product(), { seconds: 10, confirm: true }, c.deps)).state).toBe("done");
+  });
+});
+
+describe("parseRetryAfter", () => {
+  it("reads seconds, decimals, an HTTP date against an injected now, and rejects garbage", () => {
+    const now = Date.parse("Wed, 21 Oct 2026 07:28:00 GMT");
+    expect(parseRetryAfter("7")).toBe(7000);
+    expect(parseRetryAfter("1.5")).toBe(1500);
+    expect(parseRetryAfter("Wed, 21 Oct 2026 07:28:12 GMT", now)).toBe(12_000);
+    expect(parseRetryAfter("Wed, 21 Oct 2026 07:27:00 GMT", now)).toBe(0);
+    expect(parseRetryAfter("soon")).toBeUndefined();
+    expect(parseRetryAfter(null)).toBeUndefined();
   });
 });

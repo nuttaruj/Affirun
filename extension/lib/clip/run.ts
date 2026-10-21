@@ -8,6 +8,7 @@ import { estimateOpenRouter } from "../openrouter/estimate";
 import { createOpenRouterClient } from "../openrouter/http";
 import { listVideoModels, selectableDurations } from "../openrouter/video";
 import { planFull } from "../plan/planner";
+import { plannerFailureText, withPlannerRetry } from "../plan/retry";
 import { DEFAULT_MAX_THAI_CHARS_PER_SECOND } from "../plan/prompt";
 import type { ProductInput } from "../plan/schema";
 import type { Product } from "../research/shopee";
@@ -256,7 +257,7 @@ interface NewJob {
   model?: string;
 }
 
-/** Saves a "planning" job, plans once (nothing is spent on video yet if that fails), then advances it. */
+/** Saves a "planning" job, plans (transient errors retried; nothing is spent on video yet if that fails), then advances it. */
 async function startJob(c: Ctx, product: Product, images: InlineImage[], n: NewJob, chat: GeminiChat, maxThaiCharsPerSecond?: number): Promise<ClipResult> {
   const job: ClipJob = {
     id: c.deps.newId?.() ?? crypto.randomUUID(),
@@ -273,13 +274,22 @@ async function startJob(c: Ctx, product: Product, images: InlineImage[], n: NewJ
     ...(n.provider ? { provider: n.provider, model: n.model } : {}),
   };
   await save(c, job, "planning");
+  const providerName = n.provider === "openrouter" ? "OpenRouter" : "Gemini";
   try {
-    const { plan, costUsd } = await planFull(chat, toProductInput(product), images, { segments: n.segments, ...(maxThaiCharsPerSecond ? { maxThaiCharsPerSecond } : {}) });
+    // The one call that may be retried: it runs before any video POST and a failed planner call is not billed.
+    const { plan, costUsd } = await withPlannerRetry(
+      () => planFull(chat, toProductInput(product), images, { segments: n.segments, ...(maxThaiCharsPerSecond ? { maxThaiCharsPerSecond } : {}) }),
+      {
+        sleep: c.sleep,
+        onRetry: (attempt, max) =>
+          c.deps.onProgress?.({ jobId: job.id, state: "planning", segmentsDone: 0, segmentsTotal: job.segments.length, notice: `${providerName} ไม่ว่างชั่วคราว กำลังลองใหม่ (${attempt}/${max})…` }),
+      },
+    );
     job.plan = plan;
     job.plannerCostUsd = costUsd ?? PLANNER_USD_ESTIMATE;
   } catch (e) {
     job.state = "failed";
-    job.reason = c.ad.redact(errMsg(e));
+    job.reason = c.ad.redact(plannerFailureText(e, providerName) ?? errMsg(e));
     await save(c, job, job.reason);
     return result(job);
   }

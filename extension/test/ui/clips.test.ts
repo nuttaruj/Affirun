@@ -345,3 +345,32 @@ describe("result actions (real engine, fake Gemini)", () => {
     expect(downloadName("", at(0))).toBe(`Affirun/clip-${NOW.getTime()}.mp4`);
   });
 });
+
+describe("planner failure", () => {
+  it("leaves the product usable again; a second confirm runs only on an explicit call", async () => {
+    const { env, fake } = await mkEnv({}, { segments: 1, plannerStatus: (n) => (n <= 4 ? 503 : undefined) });
+    const c = createClipController(env);
+    await c.confirm(product(), 10);
+    expect(c.views.get("shopee:1")).toMatchObject({ phase: "failed" });
+    expect(c.views.get("shopee:1")?.reason).toContain("(503)");
+    expect(c.isBusy("shopee:1")).toBe(false);
+    expect(fake.plannerPosts()).toHaveLength(4);
+    expect(fake.interactionPosts()).toHaveLength(0);
+    await c.confirm(product(), 10);
+    expect(c.views.get("shopee:1")).toMatchObject({ phase: "done" });
+    expect(fake.plannerPosts()).toHaveLength(5);
+  });
+
+  it("shows the retry notice while the planner is retried", async () => {
+    const { env } = await mkEnv({}, { segments: 1, plannerStatus: (n) => (n === 1 ? 503 : undefined) });
+    const seen: string[] = [];
+    const c = createClipController({ ...env, onChange: () => void seen.push(c.views.get("shopee:1")?.message ?? "") });
+    await c.confirm(product(), 10);
+    const i = seen.indexOf("Gemini ไม่ว่างชั่วคราว กำลังลองใหม่ (1/3)…");
+    expect(i).toBeGreaterThanOrEqual(0);
+    // once the plan succeeds the row shows stage text again, never the retry notice
+    expect(seen.slice(i + 1).length).toBeGreaterThan(0);
+    expect(seen.slice(i + 1).some((m) => m.includes("กำลังลองใหม่"))).toBe(false);
+    expect(c.views.get("shopee:1")?.message).not.toContain("กำลังลองใหม่");
+  });
+});

@@ -136,7 +136,7 @@ export function createClipController(env: ClipEnv) {
 
   const progressFor = (productId: string, itemId: string, phase: "running" | "resuming") => (p: ClipProgress) => {
     const old = views.get(productId);
-    set({ ...(old ?? { productId, itemId, costUsd: 0 }), productId, itemId, jobId: p.jobId, phase, stage: p.state, message: `${STATE_TEXT[p.state] ?? p.state} (${p.segmentsDone}/${p.segmentsTotal} ช่วง)`, costUsd: old?.costUsd ?? 0 });
+    set({ ...(old ?? { productId, itemId, costUsd: 0 }), productId, itemId, jobId: p.jobId, phase, stage: p.state, message: p.notice ?? `${STATE_TEXT[p.state] ?? p.state} (${p.segmentsDone}/${p.segmentsTotal} ช่วง)`, costUsd: old?.costUsd ?? 0 });
   };
 
   const dlOpts = (url: string, itemId: string) => ({ url, filename: downloadName(itemId, env.engine?.now?.()), conflictAction: "uniquify" as const, saveAs: false });
