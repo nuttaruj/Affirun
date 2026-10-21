@@ -21,6 +21,12 @@ export const isQuotaExhausted = (e: unknown) =>
 export const isPlannerRetryable = (e: unknown) =>
   (e instanceof NetworkError && !e.timeout) || (e instanceof HttpError && RETRY_STATUSES.has(e.status) && !isQuotaExhausted(e));
 
+/** A 400 that names the response schema: this model cannot take the request, another may. Any other 4xx is the request's fault and ends the round. */
+export const isSchemaRejection = (e: unknown) => e instanceof HttpError && e.status === 400 && /schema/i.test(e.body);
+
+/** Appended to the failure text once every planner model was tried. */
+export const ALL_MODELS_TRIED_TEXT = "ลองทุกรุ่นแล้ว";
+
 export interface RetryOptions {
   sleep: (ms: number) => Promise<void>;
   /** Called before each wait: `attempt` of `max` retries. */

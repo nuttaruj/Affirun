@@ -27,6 +27,10 @@ export interface ClipJob extends Job {
   /** The style this clip was planned with, no `random` left. Saved once at the start; a resume reuses it and never resolves again. Absent on jobs saved before styles. */
   style?: ResolvedStyle;
   plannerCostUsd?: number;
+  /** Gemini planner model that produced the plan (or the billed rejected plan). Absent for OpenRouter and for jobs saved before fallback. */
+  plannerModel?: string;
+  /** Planner models left without a plan: `busy` = retries used up, `schema` = the model refused the response schema (400). */
+  plannerSkipped?: { model: string; why: "busy" | "schema" }[];
   /** planner + completed segments, always an estimate. */
   costUsd: number;
   costEstimated: true;

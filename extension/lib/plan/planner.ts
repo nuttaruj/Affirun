@@ -92,6 +92,8 @@ export interface PlanOptions {
   style?: ResolvedStyle;
   /** Why the previous answer was rejected; sent in the user message of a re-plan. */
   feedback?: string;
+  /** Gemini planner model id; absent = the primary. Ignored by the OpenRouter chat. */
+  model?: string;
 }
 
 /** Exactly one chat call; the result is validated, never repaired or retried here. */
@@ -116,6 +118,7 @@ export async function planFull(
     images,
     schema: segmentedPlanJsonSchema,
     timeoutMs: opts.timeoutMs,
+    ...(opts.model ? { model: opts.model } : {}),
   });
   if (text.trim() === "") throw new PlanError("empty model response");
   let raw: unknown;

@@ -1,5 +1,5 @@
 import { getJob, listJobs, listProducts, putJob, putVideo } from "../db";
-import { createGeminiChat, type GeminiChat, type InlineImage } from "../gemini/chat";
+import { GEMINI_PLANNER_MODELS, createGeminiChat, type GeminiChat, type InlineImage } from "../gemini/chat";
 import { createGeminiClient } from "../gemini/http";
 import { SEGMENT_SECONDS } from "../gemini/video";
 import { HttpError, errMsg, isRateLimit, isRejection } from "../http/core";
@@ -11,7 +11,7 @@ import { listVideoModels, selectableDurations } from "../openrouter/video";
 import { PlanContentError, planFull } from "../plan/planner";
 import { LEGACY_STYLE, type ResolvedStyle } from "../style/catalog";
 import { styleProblem } from "../style/resolve";
-import { plannerFailureText, withPlannerRetry } from "../plan/retry";
+import { ALL_MODELS_TRIED_TEXT, isPlannerRetryable, isSchemaRejection, plannerFailureText, withPlannerRetry } from "../plan/retry";
 import { DEFAULT_MAX_THAI_CHARS_PER_SECOND } from "../plan/prompt";
 import type { ProductInput } from "../plan/schema";
 import type { Product } from "../research/shopee";
@@ -324,7 +324,7 @@ interface NewJob {
 }
 
 /** Saves a "planning" job, plans (transient errors retried; nothing is spent on video yet if that fails), then advances it. */
-async function startJob(c: Ctx, product: Product, images: InlineImage[], n: NewJob, chat: GeminiChat, style: ResolvedStyle, maxThaiCharsPerSecond?: number): Promise<ClipResult> {
+async function startJob(c: Ctx, product: Product, images: InlineImage[], n: NewJob, chat: GeminiChat, style: ResolvedStyle, maxThaiCharsPerSecond?: number, models?: readonly string[]): Promise<ClipResult> {
   const job: ClipJob = {
     id: c.deps.newId?.() ?? crypto.randomUUID(),
     productId: product.id,
@@ -342,35 +342,59 @@ async function startJob(c: Ctx, product: Product, images: InlineImage[], n: NewJ
   };
   await save(c, job, "planning");
   const providerName = n.provider === "openrouter" ? "OpenRouter" : "Gemini";
+  // The planner models in order (OpenRouter has one: undefined = its own fixed model). `at` is the one in use.
+  const ladder: (string | undefined)[] = models?.length ? [...models] : [undefined];
+  let at = 0;
+  let exhausted = false;
+  const progress = (notice: string) => c.deps.onProgress?.({ jobId: job.id, state: "planning", segmentsDone: 0, segmentsTotal: job.segments.length, notice });
   try {
     // The calls that may be retried: they run before any video POST and a failed planner call is not billed.
-    const planOnce = (feedback?: string) =>
+    const planOn = (model: string | undefined, feedback?: string) =>
       withPlannerRetry(
-        () => planFull(chat, toProductInput(product), images, { segments: n.segments, style, ...(feedback ? { feedback } : {}), ...(maxThaiCharsPerSecond ? { maxThaiCharsPerSecond } : {}) }),
-        {
-          sleep: c.sleep,
-          onRetry: (attempt, max) =>
-            c.deps.onProgress?.({ jobId: job.id, state: "planning", segmentsDone: 0, segmentsTotal: job.segments.length, notice: `${providerName} ไม่ว่างชั่วคราว กำลังลองใหม่ (${attempt}/${max})…` }),
-        },
+        () => planFull(chat, toProductInput(product), images, { segments: n.segments, style, ...(model ? { model } : {}), ...(feedback ? { feedback } : {}), ...(maxThaiCharsPerSecond ? { maxThaiCharsPerSecond } : {}) }),
+        { sleep: c.sleep, onRetry: (attempt, max) => progress(`${providerName} ไม่ว่างชั่วคราว กำลังลองใหม่ (${attempt}/${max})…`) },
       );
+    // A model is left only when its own retries are used up or it refuses the schema; each next model gets its own full retry cycle.
+    // Never on a timeout, a quota 429, another 4xx or a content failure: those end the round (or re-plan) on the same model.
+    const planFirst = async () => {
+      for (;;) {
+        try {
+          return await planOn(ladder[at]);
+        } catch (e) {
+          const why = isSchemaRejection(e) ? "schema" : isPlannerRetryable(e) ? "busy" : undefined;
+          if (!why) throw e;
+          const next = ladder[at + 1];
+          if (next === undefined) {
+            exhausted = ladder.length > 1;
+            throw e;
+          }
+          (job.plannerSkipped ??= []).push({ model: ladder[at]!, why });
+          progress(why === "busy" ? `${providerName} ไม่ว่าง สลับไปใช้รุ่นสำรอง (${next})…` : `${providerName} รุ่น ${ladder[at]} ใช้รูปแบบคำตอบนี้ไม่ได้ สลับไปใช้รุ่นสำรอง (${next})…`);
+          at++;
+        }
+      }
+    };
     let planned;
     try {
-      planned = await planOnce();
+      planned = await planFirst();
     } catch (e) {
       // Banned word / Latin letters / pronunciation table / narration length / character text: one re-plan only (apart from the transient retry above); a second failure ends the job before any video POST.
       if (!(e instanceof PlanContentError)) throw e;
-      // The rejected call was billed too.
+      // The rejected call was billed too. The re-plan stays on the model that produced the rejected plan.
       job.plannerCostUsd = e.costUsd ?? PLANNER_USD_ESTIMATE;
-      planned = await planOnce(e.feedback);
+      if (ladder[at]) job.plannerModel = ladder[at];
+      planned = await planOn(ladder[at], e.feedback);
       planned.costUsd = (planned.costUsd ?? PLANNER_USD_ESTIMATE) + job.plannerCostUsd;
     }
     job.plan = planned.plan;
     job.plannerCostUsd = planned.costUsd ?? PLANNER_USD_ESTIMATE;
+    if (ladder[at]) job.plannerModel = ladder[at];
   } catch (e) {
     // A second content rejection: both planner calls were billed.
     if (e instanceof PlanContentError) job.plannerCostUsd = (job.plannerCostUsd ?? 0) + (e.costUsd ?? PLANNER_USD_ESTIMATE);
     job.state = "failed";
-    job.reason = c.ad.redact(e instanceof PlanContentError ? e.reason : (plannerFailureText(e, providerName) ?? errMsg(e)));
+    const text = e instanceof PlanContentError ? e.reason : (plannerFailureText(e, providerName) ?? errMsg(e));
+    job.reason = c.ad.redact(exhausted ? `${text} (${ALL_MODELS_TRIED_TEXT})` : text);
     await save(c, job, job.reason);
     return result(job);
   }
@@ -384,7 +408,7 @@ async function runGemini(product: Product, opts: ClipOptions, deps: ClipDeps): P
   const images = await fetchProductImages(product.images, deps.fetchImpl);
   const client = geminiClient(deps);
   const c = makeCtx(deps, geminiAdapter(client), async () => images);
-  return startJob(c, product, images, { seconds: est.seconds, requestedSeconds: est.requestedSeconds, segments: est.segments }, createGeminiChat(client), opts.style ?? LEGACY_STYLE);
+  return startJob(c, product, images, { seconds: est.seconds, requestedSeconds: est.requestedSeconds, segments: est.segments }, createGeminiChat(client), opts.style ?? LEGACY_STYLE, undefined, GEMINI_PLANNER_MODELS);
 }
 
 async function runOpenRouter(product: Product, opts: ClipOptions, deps: ClipDeps): Promise<ClipResult> {

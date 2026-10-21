@@ -367,17 +367,17 @@ describe("result actions (real engine, fake Gemini)", () => {
 
 describe("planner failure", () => {
   it("leaves the product usable again; a second confirm runs only on an explicit call", async () => {
-    const { env, fake } = await mkEnv({}, { segments: 1, plannerStatus: (n) => (n <= 4 ? 503 : undefined) });
+    const { env, fake } = await mkEnv({}, { segments: 1, plannerStatus: (n) => (n <= 12 ? 503 : undefined) });
     const c = createClipController(env);
     await c.confirm(product(), 10);
     expect(c.views.get("shopee:1")).toMatchObject({ phase: "failed" });
     expect(c.views.get("shopee:1")?.reason).toContain("(503)");
     expect(c.isBusy("shopee:1")).toBe(false);
-    expect(fake.plannerPosts()).toHaveLength(4);
+    expect(fake.plannerPosts()).toHaveLength(12);
     expect(fake.interactionPosts()).toHaveLength(0);
     await c.confirm(product(), 10);
     expect(c.views.get("shopee:1")).toMatchObject({ phase: "done" });
-    expect(fake.plannerPosts()).toHaveLength(5);
+    expect(fake.plannerPosts()).toHaveLength(13);
   });
 
   it("shows the retry notice while the planner is retried", async () => {

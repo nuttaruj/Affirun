@@ -44,11 +44,14 @@ export interface FakeOpts {
   postStatus?: (n: number) => number | undefined;
   postBody?: string;
   /** Map a :generateContent call number (1-based) to a status to answer instead of success. */
-  plannerStatus?: (n: number) => number | undefined;
+  plannerStatus?: (n: number, model: string) => number | undefined;
   plannerHeaders?: Record<string, string>;
   /** Make a :generateContent call (1-based) throw instead of answering: "network" = fetch rejects, "timeout" = AbortSignal.timeout fired. */
-  plannerThrow?: (n: number) => "network" | "timeout" | undefined;
-  plannerBody?: string;
+  plannerThrow?: (n: number, model: string) => "network" | "timeout" | undefined;
+  /** The error body; a function gets the call number and the model id from the URL. */
+  plannerBody?: string | ((n: number, model: string) => string | undefined);
+  /** Token usage answered on a successful :generateContent call; default 1000 in / 500 out. */
+  plannerUsage?: { promptTokenCount: number; candidatesTokenCount: number };
   /** Make GET /interactions/<id> throw a network error while this returns true. */
   getFails?: (id: string) => boolean;
   video?: (id: string) => unknown;
@@ -74,14 +77,16 @@ export function fakeGemini(o: FakeOpts = {}) {
     if (u.hostname === "evil.example") return new Response(MP4, { status: 200 });
     if (u.pathname.endsWith(":generateContent")) {
       const n = ++plannerCalls;
-      const th = o.plannerThrow?.(n);
+      const model = /\/models\/([^/:]+):generateContent$/.exec(u.pathname)?.[1] ?? "";
+      const th = o.plannerThrow?.(n, model);
       if (th === "network") throw new TypeError("network down");
       if (th === "timeout") throw new DOMException("The operation timed out.", "TimeoutError");
-      const ps = o.plannerStatus?.(n);
-      if (ps) return new Response(o.plannerBody ?? `{"error":{"code":${ps},"message":"This model is currently experiencing high demand... ${KEY}","status":"UNAVAILABLE"}}`, { status: ps, headers: o.plannerHeaders });
+      const ps = o.plannerStatus?.(n, model);
+      const body = typeof o.plannerBody === "function" ? o.plannerBody(n, model) : o.plannerBody;
+      if (ps) return new Response(body ?? `{"error":{"code":${ps},"message":"This model is currently experiencing high demand... ${KEY}","status":"UNAVAILABLE"}}`, { status: ps, headers: o.plannerHeaders });
     }
     if (u.pathname.endsWith(":generateContent"))
-      return json({ candidates: [{ content: { parts: [{ text: JSON.stringify(o.planAt?.(plannerCalls) ?? o.plan ?? planJson(o.segments ?? 1)) }] } }], usageMetadata: { promptTokenCount: 1000, candidatesTokenCount: 500 } });
+      return json({ candidates: [{ content: { parts: [{ text: JSON.stringify(o.planAt?.(plannerCalls) ?? o.plan ?? planJson(o.segments ?? 1)) }] } }], usageMetadata: o.plannerUsage ?? { promptTokenCount: 1000, candidatesTokenCount: 500 } });
     if (method === "POST" && u.pathname.endsWith("/interactions")) {
       posts++;
       const st = o.postStatus?.(posts);

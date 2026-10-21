@@ -250,14 +250,14 @@ describe("planner retry", () => {
     expect(events.filter((e) => e.notice).map((e) => e.notice)).toEqual(["Gemini ไม่ว่างชั่วคราว กำลังลองใหม่ (1/3)…", "Gemini ไม่ว่างชั่วคราว กำลังลองใหม่ (2/3)…"]);
   });
 
-  it("4x 503: failed with the Thai message, exactly 4 planner POSTs, 0 video POSTs, no raw body, no key", async () => {
+  it("503 on every model: failed with the Thai message, exactly 12 planner POSTs (4 per model), 0 video POSTs, no raw body, no key", async () => {
     const { db, fake, deps, sleeps } = await setup({ plannerStatus: () => 503 });
     const r = await runClip(product(), { seconds: 10, confirm: true }, deps);
     expect(r.state).toBe("failed");
-    expect(r.reason).toBe("Gemini ไม่ว่างชั่วคราว (503) ยังไม่เสียเงินค่าวิดีโอ ลองกดสร้างคลิปอีกครั้งภายหลัง");
-    expect(fake.plannerPosts()).toHaveLength(4);
+    expect(r.reason).toBe("Gemini ไม่ว่างชั่วคราว (503) ยังไม่เสียเงินค่าวิดีโอ ลองกดสร้างคลิปอีกครั้งภายหลัง (ลองทุกรุ่นแล้ว)");
+    expect(fake.plannerPosts()).toHaveLength(12);
     expect(fake.interactionPosts()).toHaveLength(0);
-    expect(sleeps).toEqual([2000, 5000, 10_000]);
+    expect(sleeps).toEqual([2000, 5000, 10_000, 2000, 5000, 10_000, 2000, 5000, 10_000]);
     const saved = JSON.stringify(await getJob(db, "job-1"));
     expect(saved).not.toContain(KEY);
     expect(saved).not.toContain("high demand");
