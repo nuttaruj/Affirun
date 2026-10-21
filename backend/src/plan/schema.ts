@@ -36,7 +36,8 @@ export const FullPlanSchema = z.object({
   hashtags: z.array(z.string().min(1)),
 });
 
-export type FullPlan = z.infer<typeof FullPlanSchema>;
+/** With extensions, `videoPrompt` / `narration` hold segment 0 / all lines joined, and `segments` holds every part. */
+export type FullPlan = z.infer<typeof FullPlanSchema> & { segments?: Segment[] };
 
 type Json = Record<string, unknown>;
 
@@ -62,3 +63,19 @@ export function toStrictSchema(node: Json): Json {
 export const creativePlanJsonSchema = toStrictSchema(z.toJSONSchema(CreativePlanSchema, { target: "draft-7" }) as Json);
 
 export const fullPlanJsonSchema = toStrictSchema(z.toJSONSchema(FullPlanSchema, { target: "draft-7" }) as Json);
+
+export const SegmentSchema = z.object({
+  videoPrompt: z.string().min(1),
+  narration: z.string().min(1),
+});
+
+export type Segment = z.infer<typeof SegmentSchema>;
+
+/** Full mode with extensions: one video prompt + Thai line per segment (segment 0 is the first clip, the rest are extensions). */
+export const SegmentedPlanSchema = z.object({
+  segments: z.array(SegmentSchema).min(1),
+  postCaption: z.string().min(1),
+  hashtags: z.array(z.string().min(1)),
+});
+
+export const segmentedPlanJsonSchema = toStrictSchema(z.toJSONSchema(SegmentedPlanSchema, { target: "draft-7" }) as Json);

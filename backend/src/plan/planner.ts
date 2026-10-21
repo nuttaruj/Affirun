@@ -6,6 +6,8 @@ import {
   fullSystemPrompt,
   MAX_CAPTION_CHARS,
   narrationBudget,
+  segmentBudget,
+  segmentedSystemPrompt,
   systemPrompt,
   userText,
 } from "./prompt.js";
@@ -14,6 +16,8 @@ import {
   FullPlanSchema,
   creativePlanJsonSchema,
   fullPlanJsonSchema,
+  SegmentedPlanSchema,
+  segmentedPlanJsonSchema,
   type CreativePlan,
   type FullPlan,
   type ProductInput,
@@ -98,6 +102,48 @@ export interface FullPlanOptions {
   maxThaiCharsPerSecond?: number;
   timeoutMs?: number;
   log?: AttemptLog;
+  /** Parts of the video: 1 = a single clip (default); more = a first clip plus extensions. */
+  segments?: number;
+  baseSeconds?: number;
+  extendSeconds?: number;
+}
+
+export const DEFAULT_BASE_SECONDS = 10;
+export const DEFAULT_EXTEND_SECONDS = 10;
+
+/** 1 + ceil((seconds - base) / extend); a video no longer than the base is one clip. */
+export function segmentCount(seconds: number, baseSeconds = DEFAULT_BASE_SECONDS, extendSeconds = DEFAULT_EXTEND_SECONDS): number {
+  if (!(baseSeconds > 0) || !(extendSeconds > 0)) throw new Error("baseSeconds and extendSeconds must be positive");
+  return seconds <= baseSeconds ? 1 : 1 + Math.ceil((seconds - baseSeconds) / extendSeconds);
+}
+
+async function planSegmented(
+  chat: ChatProvider,
+  product: ProductInput,
+  imagePaths: string[],
+  opts: FullPlanOptions,
+  count: number,
+): Promise<FullPlan> {
+  const maxCps = opts.maxThaiCharsPerSecond ?? DEFAULT_MAX_THAI_CHARS_PER_SECOND;
+  const sp = {
+    segments: count,
+    baseSeconds: opts.baseSeconds ?? DEFAULT_BASE_SECONDS,
+    extendSeconds: opts.extendSeconds ?? DEFAULT_EXTEND_SECONDS,
+    maxThaiCharsPerSecond: maxCps,
+  };
+  const raw = await callPlanner(chat, imagePaths, product, segmentedSystemPrompt(sp), "segmented_plan", segmentedPlanJsonSchema, opts);
+  const parsed = SegmentedPlanSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new PlanError(`schema violation: ${parsed.error.issues.map((i) => `${i.path.join(".")} ${i.message}`).join("; ")}`);
+  }
+  const { segments, postCaption, hashtags } = parsed.data;
+  if (segments.length !== count) throw new PlanError(`segments ${segments.length} != expected ${count}`);
+  segments.forEach((s, k) => {
+    if (!s.videoPrompt.includes(`"${s.narration}"`)) throw new PlanError(`segment ${k}: narration is not quoted verbatim (in double quotes) in videoPrompt`);
+    const budget = segmentBudget(k, sp);
+    if (len(s.narration) > budget) throw new PlanError(`segment ${k}: narration ${len(s.narration)} chars > budget ${budget}`);
+  });
+  return { videoPrompt: segments[0]!.videoPrompt, narration: segments.map((s) => s.narration).join(" "), postCaption, hashtags, segments };
 }
 
 /** Exactly one chat call for Full mode: the Thai narration must sit verbatim inside the English video prompt. */
@@ -108,6 +154,8 @@ export async function planFull(
   opts: FullPlanOptions,
 ): Promise<FullPlan> {
   if (!(opts.seconds > 0)) throw new Error(`seconds ${opts.seconds} must be positive`);
+  if (opts.segments !== undefined && (!Number.isInteger(opts.segments) || opts.segments < 1)) throw new Error(`segments ${opts.segments} must be a positive integer`);
+  if ((opts.segments ?? 1) > 1) return planSegmented(chat, product, imagePaths, opts, opts.segments!);
   const maxCps = opts.maxThaiCharsPerSecond ?? DEFAULT_MAX_THAI_CHARS_PER_SECOND;
   const pp = { seconds: opts.seconds, maxThaiCharsPerSecond: maxCps };
   const raw = await callPlanner(chat, imagePaths, product, fullSystemPrompt(pp), "full_plan", fullPlanJsonSchema, opts);

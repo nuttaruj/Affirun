@@ -6,7 +6,7 @@ export type Cost = number | "unknown";
 export type AttemptEntry =
   | { type: "intent"; model: string; inputHash: string; at: string }
   | { type: "submitted"; providerJobId: string; at: string }
-  | { type: "result"; status: string; cost: Cost; isByok?: boolean; error?: string; at: string };
+  | { type: "result"; status: string; cost: Cost; isByok?: boolean; estimated?: boolean; error?: string; at: string };
 
 export interface AttemptLog {
   path: string;

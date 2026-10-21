@@ -7,9 +7,10 @@ import { probe } from "../media/ffprobe.js";
 import type { Caption } from "../media/ass.js";
 import { HttpError, isRateLimit, isRejection, NetworkError } from "../openrouter/http.js";
 import { imageToDataUri } from "../openrouter/video.js";
-import type { Provider } from "../providers/types.js";
-import { PlanError, planClip, planFull } from "../plan/planner.js";
+import { DEFAULT_BASE_SECONDS, DEFAULT_EXTEND_SECONDS, PlanError, planClip, planFull, segmentCount } from "../plan/planner.js";
 import type { CreativePlan, FullPlan, ProductInput } from "../plan/schema.js";
+import { assertCapable, type Provider } from "../providers/types.js";
+import { errMsg as msg } from "../util.js";
 import {
   acquireLock,
   assertJobMatches,
@@ -21,6 +22,7 @@ import {
   type AttemptCost,
   type Job,
   type JobMode,
+  type ShotRecord,
   type JobState,
   type StepRecord,
 } from "./job.js";
@@ -42,6 +44,9 @@ export interface RunOptions {
   seconds: number;
   shotSeconds: number;
   concurrency?: number;
+  /** Full mode with a provider that can extend: length of the first clip and of each extension. Default 10 / 10. */
+  baseSeconds?: number;
+  extendSeconds?: number;
   /** false skips burned-in captions (ffmpeg without the subtitles filter). */
   captions?: boolean;
   intervalMs?: number;
@@ -51,7 +56,6 @@ export interface RunOptions {
   env?: NodeJS.ProcessEnv;
 }
 
-const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** Wraps an attempt log to learn whether a request was sent and what result it logged. */
 function capture(base: AttemptLog) {
@@ -60,7 +64,7 @@ function capture(base: AttemptLog) {
     path: base.path,
     append(entry) {
       if (entry.type === "intent") seen.intent = true;
-      if (entry.type === "result") seen.results.push({ status: entry.status, cost: entry.cost });
+      if (entry.type === "result") seen.results.push({ status: entry.status, cost: entry.cost, ...(entry.estimated ? { estimated: true } : {}) });
       base.append(entry);
     },
   };
@@ -101,6 +105,8 @@ export function costReport(job: Job) {
     total: all.reduce((a, s) => a + s.total, 0),
     unknownCount: unknown.length,
     unknown,
+    /** Attempts whose cost was computed from a rate card or guessed, not billed. */
+    estimatedCount: all.flatMap((s) => s.attempts).filter((c) => c.estimated).length,
     steps: {
       plan,
       video: { total: video.reduce((a, s) => a + s.total, 0), shots: video },
@@ -122,7 +128,29 @@ export async function runJob(o: RunOptions): Promise<Job> {
 async function runLocked(o: RunOptions): Promise<Job> {
   const dir = jobDir(o.runsDir, o.jobId);
   const mode: JobMode = o.mode ?? "compose";
-  const params = { mode, provider: o.provider.name, model: o.model, resolution: o.resolution, seconds: o.seconds, shotSeconds: o.shotSeconds };
+  const baseSeconds = o.baseSeconds ?? DEFAULT_BASE_SECONDS;
+  const extendSeconds = o.extendSeconds ?? DEFAULT_EXTEND_SECONDS;
+  // A provider that can extend builds a long full-mode clip as a first clip plus extensions; others make one clip.
+  const canExtend = mode === "full" && typeof o.provider.video.extend === "function";
+  const segmentTotal = canExtend ? segmentCount(o.seconds, baseSeconds, extendSeconds) : 1;
+  const params = {
+    mode,
+    provider: o.provider.name,
+    model: o.model,
+    resolution: o.resolution,
+    seconds: o.seconds,
+    shotSeconds: o.shotSeconds,
+    ...(canExtend ? { baseSeconds, extendSeconds } : {}),
+  };
+  // Pre-spend checks (no job file, no request yet, so before the planner too).
+  if (mode === "compose" && o.provider.name === "gemini") {
+    throw new Error("compose mode is not supported with --provider gemini: Omni has no duration parameter, so shots cannot be sized (use --mode full)");
+  }
+  if (mode === "full") {
+    // The real length is what gets built: the first clip plus whole extensions, which can exceed --seconds.
+    const actual = canExtend ? baseSeconds + (segmentTotal - 1) * extendSeconds : o.seconds;
+    assertCapable(await o.provider.video.capabilities(o.model), o.model, actual, o.resolution, true);
+  }
   const stored = await loadJob(o.runsDir, o.jobId);
   if (stored) assertJobMatches(stored, params);
   const job = stored ?? newJob(o.jobId, params);
@@ -171,7 +199,7 @@ async function runLocked(o: RunOptions): Promise<Job> {
     const cap = capture(baseLog);
     try {
       let made: CreativePlan | FullPlan;
-      if (mode === "full") made = fullPlan = await planFull(o.provider.chat, o.product, o.images, { seconds: o.seconds, log: cap.log });
+      if (mode === "full") made = fullPlan = await planFull(o.provider.chat, o.product, o.images, { seconds: o.seconds, segments: segmentTotal, baseSeconds, extendSeconds, log: cap.log });
       else made = plan = await planClip(o.provider.chat, o.product, o.images, { targetSeconds: o.seconds, shotSeconds: o.shotSeconds, log: cap.log });
       job.plan.costs.push(...cap.seen.results);
       await writeAtomic(planPath, JSON.stringify(made, null, 2));
@@ -220,11 +248,115 @@ async function runLocked(o: RunOptions): Promise<Job> {
       await store.save();
     };
 
+    /**
+     * Full mode with extensions: segment 0 is submitted with the first image, segment k extends segment k-1
+     * once that one is completed. Every id is saved before it is polled, so a rerun polls and never resends.
+     * Only the last segment is downloaded: the provider returns the combined clip.
+     */
+    const runChain = async (s: ShotRecord, i: number, segs: { videoPrompt: string }[], outPath: string) => {
+      const ids = (s.segmentIds ??= []);
+      if (s.file && existsSync(join(dir, s.file))) {
+        s.state = "done";
+        await store.save();
+        return;
+      }
+      if (s.state === "failed" || s.state === "needs_reconcile" || stopped) return;
+
+      // Sends segment k; undefined = the job was stopped or halted (state already recorded).
+      const send = async (k: number): Promise<string | undefined> => {
+        for (let tries = 1; ; tries++) {
+          const cap = capture(baseLog);
+          try {
+            if (k === 0) {
+              return await o.provider.video.submit(
+                {
+                  model: o.model,
+                  prompt: segs[0]!.videoPrompt,
+                  imageDataUri: images[0]!,
+                  duration: baseSeconds,
+                  resolution: o.resolution,
+                  aspectRatio: "9:16",
+                  generateAudio: true,
+                },
+                cap.log,
+              );
+            }
+            return await o.provider.video.extend!(ids[k - 1]!, segs[k]!.videoPrompt, cap.log);
+          } catch (e) {
+            const nothingSent = isRateLimit(e) || (!cap.seen.intent && (e instanceof NetworkError || (e instanceof HttpError && !isRejection(e))));
+            if (nothingSent) {
+              if (tries < MAX_RATE_LIMIT_TRIES) {
+                await sleep((o.retryBaseMs ?? 1000) * 2 ** (tries - 1));
+                continue;
+              }
+              s.state = ids.length ? "submitted" : "pending";
+              s.reason = `segment ${k}: not sent after ${tries} tries: ${msg(e)}`;
+              notes.push(`shot ${i}: ${s.reason}`);
+              halt();
+            } else if (cap.seen.intent && !isRejection(e)) {
+              s.costs.push(...cap.seen.results);
+              stop(s, "needs_reconcile", `segment ${k} send may have reached the provider: ${msg(e)}`);
+            } else {
+              s.costs.push({ status: "rejected", cost: 0 });
+              stop(s, "failed", `segment ${k}: ${msg(e)}`);
+            }
+            await store.save();
+            return undefined;
+          }
+        }
+      };
+
+      for (let k = 0; k < segs.length; k++) {
+        if (ids[k] === undefined) {
+          if (s.attempts === 0) s.attempts = 1;
+          s.state = "submitting";
+          await store.save();
+          const id = await send(k);
+          if (id === undefined) return;
+          ids.push(id);
+          s.state = "submitted";
+          await store.save();
+        }
+        const id = ids[k]!;
+        let st;
+        try {
+          st = await o.provider.video.poll(id, { intervalMs: o.intervalMs, sleep, log: baseLog });
+        } catch (e) {
+          // The paid job may still be running: the ids stay saved, a rerun resumes polling.
+          notes.push(`shot ${i} segment ${k} (${id}): ${msg(e)}`);
+          return;
+        }
+        if (!s.costs.some((c) => c.providerJobId === id)) {
+          s.costs.push({ providerJobId: id, status: st.status, cost: st.cost, ...(st.estimated ? { estimated: true } : {}) });
+        }
+        if (st.status !== "completed") {
+          s.failedJobIds.push(id);
+          stop(s, "failed", `segment ${k} (${id}) ${st.status}${st.error ? `: ${st.error}` : ""}`);
+          await store.save();
+          return;
+        }
+        await store.save();
+      }
+      const lastId = ids[segs.length - 1]!;
+      const lastCost = s.costs.find((c) => c.providerJobId === lastId)?.cost;
+      try {
+        await o.provider.video.download(lastId, outPath, { log: baseLog, cost: lastCost });
+      } catch (e) {
+        notes.push(`shot ${i} (${lastId}) download: ${msg(e)}`);
+        return;
+      }
+      s.file = rel(outPath);
+      s.state = "done";
+      await store.save();
+    };
+
     const runShot = async (i: number) => {
       const s = job.shots[i]!;
       const spec = specs[i]!;
       const outPath = mode === "full" ? finalPath : join(dir, `shot-${i}.mp4`);
       settleInFlight(s, `shot ${i} submit`);
+      const segs = fullPlan?.segments;
+      if (segs && segs.length > 1) return runChain(s, i, segs, outPath);
       for (;;) {
         if (s.file && existsSync(join(dir, s.file))) {
           s.state = "done";
@@ -310,7 +442,7 @@ async function runLocked(o: RunOptions): Promise<Job> {
           notes.push(`shot ${i} (${id}): ${msg(e)}`);
           return;
         }
-        if (!s.costs.some((c) => c.providerJobId === id)) s.costs.push({ providerJobId: id, status: st.status, cost: st.cost });
+        if (!s.costs.some((c) => c.providerJobId === id)) s.costs.push({ providerJobId: id, status: st.status, cost: st.cost, ...(st.estimated ? { estimated: true } : {}) });
         if (st.status === "completed") {
           try {
             await o.provider.video.download(id, outPath, { log: baseLog, cost: st.cost });

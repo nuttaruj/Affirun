@@ -384,10 +384,10 @@ describe("make:clip --mode full", () => {
 });
 
 describe("--provider", () => {
-  it("gemini is not implemented yet: error before any request", async () => {
+  it("gemini rejects an OpenRouter model id before any request", async () => {
     const t = await setup();
     const p = provider();
-    await expect(t.run(p.fetchImpl, [...JOB, ...FULL, "--provider", "gemini"], { GEMINI_API_KEY: "g-test-key" }, "full")).rejects.toThrow(/gemini is not implemented/);
+    await expect(t.run(p.fetchImpl, [...JOB, ...FULL, "--provider", "gemini"], { GEMINI_API_KEY: "g-test-key" }, "full")).rejects.toThrow(/not supported by the gemini provider/);
     expect(p.calls).toHaveLength(0);
   });
 

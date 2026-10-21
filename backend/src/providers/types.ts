@@ -27,6 +27,8 @@ export interface VideoCaps {
   audioNote?: string;
   /** The provider can continue a finished clip (see VideoProvider.extend). */
   extend?: boolean;
+  /** Longest total clip (seconds) the provider can build, extensions included. */
+  maxSeconds?: number;
 }
 
 export interface VideoRequest {
@@ -51,6 +53,8 @@ export interface VideoResult {
   status: string;
   error?: string | null;
   cost: Cost;
+  /** The cost was computed from our own rate card or a guess, not billed by the provider. */
+  estimated?: boolean;
 }
 
 export interface VideoEstimate {
@@ -112,6 +116,9 @@ export function assertCapable(
 ): void {
   if (caps.durations && !caps.durations.includes(duration)) {
     throw new Error(`${model} does not support duration ${duration}s (supported: ${caps.durations.join(", ")})`);
+  }
+  if (caps.maxSeconds !== undefined && duration > caps.maxSeconds) {
+    throw new Error(`${model} cannot build a clip longer than ${caps.maxSeconds}s (requested ${duration}s)`);
   }
   if (caps.resolutions && !caps.resolutions.includes(resolution)) {
     throw new Error(`${model} does not support resolution ${resolution} (supported: ${caps.resolutions.join(", ")})`);

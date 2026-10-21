@@ -69,7 +69,7 @@ export async function main(argv: string[], deps: ProbeDeps = {}): Promise<number
       product: { type: "string" },
       models: { type: "string" },
       provider: { type: "string", default: "gemini" },
-      resolution: { type: "string", default: "480p" },
+      resolution: { type: "string" },
       duration: { type: "string", default: "5" },
       audio: { type: "boolean", default: false },
       "prompt-file": { type: "string" },
@@ -84,12 +84,13 @@ export async function main(argv: string[], deps: ProbeDeps = {}): Promise<number
   const runsDir = deps.runsDir ?? join(backendRoot, "runs");
   const modelIds = values.models.split(",").map((s) => s.trim()).filter(Boolean);
   const duration = Number(values.duration);
-  const resolution = values.resolution as string;
   if (!Number.isFinite(duration) || duration <= 0) throw new Error(`bad --duration ${values.duration}`);
 
   const env = deps.env ?? process.env;
   const provider = values.provider as ProviderName;
   if (!PROVIDER_NAMES.includes(provider)) throw new Error(`bad --provider ${values.provider} (gemini or openrouter)`);
+  // Gemini Omni is only wired for 720p; assertCapable rejects any other value before a request.
+  const resolution = values.resolution ?? (provider === "gemini" ? "720p" : "480p");
   const { apiKey } = loadConfig(provider, env, deps.env ? null : undefined);
   const prov = createProvider(provider, { apiKey, fetchImpl: deps.fetchImpl });
   const product = await loadProduct(resolve(baseDir, values.product));
