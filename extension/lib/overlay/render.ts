@@ -4,7 +4,10 @@ import thaiUrl from "../../assets/fonts/noto-sans-thai-thai-700-normal.woff2?url
 import type { Overlay } from "../plan/schema";
 import type { TextStyle } from "../style/catalog";
 import { assertHasVideo, assertWholeClip } from "./guard";
-import { activeLabel, boxX, fitFontSize, layoutOverlay, type Label } from "./layout";
+import { activeLabel, layoutOverlay, type Label } from "./layout";
+import { clipSeed } from "./motion";
+import { paintLabel } from "./paint";
+import { animAt, planLabel, type LabelPlan } from "./plan";
 import { lookOf } from "./styles";
 
 export interface OverlayRequest {
@@ -52,8 +55,9 @@ export const renderOverlay: OverlayRenderer = async ({ blob, overlay, textStyle 
     let ctx: OffscreenCanvasRenderingContext2D | null = null;
     /** Timestamp of the first frame: label times are measured from it, so a clip that does not start at 0 still lines up. */
     let t0: number | undefined;
-    /** Font size and text width of a label, measured once (the text and the canvas size do not change). */
-    const fits = new Map<Label, { size: number; textW: number }>();
+    /** Layout, fonts, boxes and arrow of a label, computed once (the text and the canvas size do not change). */
+    const plans = new Map<Label, LabelPlan>();
+    const seed = clipSeed(overlay.title, overlay.callouts);
     const font = (px: number) => `700 ${px}px "${FAMILY}", sans-serif`;
 
     // Audio is left alone: no option that forces a transcode is set on it, so it is copied.
@@ -72,55 +76,28 @@ export const renderOverlay: OverlayRenderer = async ({ blob, overlay, textStyle 
           const w = g.canvas.width;
           sample.draw(g, 0, 0);
           t0 ??= sample.timestamp;
-          const label = activeLabel(labels, sample.timestamp - t0);
+          const t = sample.timestamp - t0;
+          const label = activeLabel(labels, t);
           if (!label) return g.canvas;
 
-          const base = (label.kind === "title" ? look.titleSize : look.calloutSize) * w;
-          const pad = base * 0.45;
-          let fit = fits.get(label);
-          if (!fit) {
-            const size = fitFontSize(
-              (px) => {
+          let plan = plans.get(label);
+          if (!plan) {
+            plan = planLabel({
+              label,
+              index: labels.indexOf(label),
+              look,
+              frameW: w,
+              frameH: g.canvas.height,
+              seed,
+              measure: (px, text) => {
                 g.font = font(px);
-                return g.measureText(label.text).width;
+                return g.measureText(text).width;
               },
-              base,
-              Math.round(base * 0.4),
-              w * 0.86 - pad * 2,
-            );
-            g.font = font(size);
-            fit = { size, textW: g.measureText(label.text).width };
-            fits.set(label, fit);
+            });
+            plans.set(label, plan);
           }
-          const { size, textW } = fit;
-          g.font = font(size);
-          g.textBaseline = "middle";
-          g.textAlign = "left";
-          g.lineJoin = "round";
-          const boxW = textW + pad * 2;
-          const boxH = size + pad * 1.2;
-          const x = boxX(label.side, w, boxW, w * 0.05);
-          const y = label.yFrac * g.canvas.height - boxH / 2;
-
-          g.save();
-          if (look.box) {
-            g.fillStyle = look.box;
-            g.beginPath();
-            g.roundRect(x, y, boxW, boxH, look.boxRadius * w);
-            g.fill();
-          }
-          if (look.glow) {
-            g.shadowColor = look.glow;
-            g.shadowBlur = size * 0.35;
-          }
-          if (look.stroke) {
-            g.strokeStyle = look.stroke;
-            g.lineWidth = Math.max(2, size * 0.12);
-            g.strokeText(label.text, x + pad, y + boxH / 2);
-          }
-          g.fillStyle = look.fill;
-          g.fillText(label.text, x + pad, y + boxH / 2);
-          g.restore();
+          const local = t - label.start;
+          paintLabel(g, plan, look, animAt(plan, look, local), local, font);
           return g.canvas;
         },
       },
