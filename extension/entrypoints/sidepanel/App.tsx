@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { listProducts, openDb } from "../../lib/db";
+import { clearProducts, listProducts, openDb } from "../../lib/db";
 import type { CapturedMessage } from "../../lib/messages";
 import { select, type Ranked } from "../../lib/research/score";
 import { isShopeeImageUrl } from "../../lib/research/shopee";
@@ -19,7 +19,8 @@ import {
   testGeminiKey,
   type Provider,
 } from "../../lib/settings";
-import { getBatch, getRoundStart, isAffiliateUrl, refreshTab, resetRound, viewCandidates, type ViewMode } from "../../lib/sink";
+import { clearAll, getBatch, getRoundStart, isAffiliateUrl, refreshTab, viewCandidates, type ViewMode } from "../../lib/sink";
+import { clipCooldowns, withCooldown } from "../../lib/clip/cooldown";
 import { CLIP_LENGTHS, confirmText, createClipController, fmtUsd, type ClipController } from "./clips";
 import type { Product } from "../../lib/research/shopee";
 import "./style.css";
@@ -74,13 +75,13 @@ async function resolveTab(): Promise<number | null> {
 let dbPromise: Promise<IDBDatabase> | null = null;
 const getDb = () => (dbPromise ??= openDb());
 
-async function rank(mode: ViewMode, tabId: number | null): Promise<{ rows: Ranked[]; roundCount: number; lastAt: string | null }> {
+async function rank(mode: ViewMode, tabId: number | null): Promise<{ rows: Ranked[]; roundCount: number; lastAt: string | null; total: number }> {
   const all = await listProducts(await getDb());
   const batch = tabId === null ? null : await getBatch(chrome.storage.session, tabId);
   const start = await getRoundStart(chrome.storage.session);
   const inRound = start === null ? [] : all.filter((p) => p.lastSeenAt >= start);
   const lastAt = inRound.reduce<string | null>((m, p) => (m === null || p.lastSeenAt > m ? p.lastSeenAt : m), null);
-  return { rows: select(viewCandidates(all, mode, batch), { perShop: Infinity }), roundCount: inRound.length, lastAt };
+  return { rows: select(viewCandidates(withCooldown(all, await clipCooldowns(await getDb())), mode, batch), { perShop: Infinity }), roundCount: inRound.length, lastAt, total: all.length };
 }
 
 export function App() {
@@ -89,6 +90,9 @@ export function App() {
   const [status, setStatus] = useState("");
   const [rows, setRows] = useState<Ranked[]>([]);
   const [roundCount, setRoundCount] = useState(0);
+  const [storedCount, setStoredCount] = useState(0);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearMsg, setClearMsg] = useState("");
   const [lastAt, setLastAt] = useState<string | null>(null);
   const [hasTab, setHasTab] = useState<boolean | null>(null);
   const [mode, setMode] = useState<ViewMode>("page");
@@ -123,6 +127,7 @@ export function App() {
           if (seq !== rankSeq.current) return; // a newer request superseded this one
           setRows(r.rows);
           setRoundCount(r.roundCount);
+          setStoredCount(r.total);
           setLastAt(r.lastAt);
           setStatus("");
         },
@@ -246,7 +251,7 @@ export function App() {
     setDialog({ product, seconds: provider === "openrouter" ? (orDurations[0] ?? 0) : 20 });
   };
 
-  const dialogOpen = dialog !== null;
+  const dialogOpen = dialog !== null || confirmClear;
   useEffect(() => {
     if (dialogOpen) dialogRef.current?.focus();
     else {
@@ -260,6 +265,7 @@ export function App() {
     if (e.key === "Escape") {
       e.stopPropagation();
       setDialog(null);
+      setConfirmClear(false);
       return;
     }
     if (e.key !== "Tab") return;
@@ -280,8 +286,32 @@ export function App() {
     }
   };
 
-  const newRound = async () => {
-    await resetRound(chrome.storage.session);
+  const openClear = () => {
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setConfirmClear(true);
+  };
+
+  // The tab to act on, validated again (full page: the ?tab= tab must still be an affiliate tab).
+  const boundTab = async () => (IS_FULL ? await resolveTab() : (tabRef.current ?? (await resolveTab())));
+
+  // Products only: jobs, videos and the cost ledger stay. Then the round and page batches reset and the tab reloads.
+  const clearAllProducts = async () => {
+    setConfirmClear(false);
+    setClearMsg("");
+    try {
+      const r = await clearAll({
+        clearProducts: async () => clearProducts(await getDb()),
+        store: chrome.storage.session,
+        reload: (t) => chrome.tabs.reload(t),
+        tabId: await boundTab(),
+      });
+      if (r.reloaded) setRefreshing(true);
+      if (r.resetFailed) setClearMsg("ลบสินค้าแล้วแต่รีเซ็ตตัวนับไม่สำเร็จ");
+    } catch (e) {
+      // Nothing was deleted or reloaded; keep the reason on screen (a rank would not clear it: it has its own line).
+      setClearMsg(`ล้างสินค้าไม่สำเร็จ: ${e instanceof Error ? e.message : String(e)}`);
+      return;
+    }
     reloadRef.current();
   };
 
@@ -296,7 +326,7 @@ export function App() {
     setRefreshing(true);
     try {
       // The full page re-validates its bound tab right before reloading it.
-      const id = IS_FULL ? await resolveTab() : (tabRef.current ?? (await resolveTab()));
+      const id = await boundTab();
       if (!(await refreshTab((t) => chrome.tabs.reload(t), id))) {
         setRefreshing(false);
         setStatus("ไม่พบแท็บ affiliate.shopee.co.th กรุณาเปิดและเข้าสู่ระบบก่อน");
@@ -424,8 +454,8 @@ export function App() {
           <span role="status">
             เก็บแล้ว {roundCount} ตัวในรอบนี้{lastAt ? ` · เก็บล่าสุด ${new Date(lastAt).toLocaleTimeString("th-TH")}` : ""}
           </span>
-          <button className="btn btn-quiet" onClick={() => void newRound()}>
-            เริ่มรอบใหม่
+          <button className="btn btn-quiet" onClick={openClear}>
+            ล้างสินค้าทั้งหมด
           </button>
         </div>
       </div>
@@ -448,6 +478,9 @@ export function App() {
       )}
       <p role="status" className="status-line">
         {status}
+      </p>
+      <p role="alert" className="status-line">
+        {clearMsg}
       </p>
       {rows.length > 0 && (
         <ul className="grid">
@@ -505,6 +538,24 @@ export function App() {
         {clips?.notice ?? ""}
       </p>
       {clips && <p className="footer-cost num">ค่าใช้จ่ายรวมโดยประมาณ {fmtUsd(clips.totalCostUsd())}</p>}
+      {confirmClear && (
+        <div className="scrim">
+          <div className="dialog" role="dialog" aria-modal="true" aria-label="ยืนยันล้างสินค้า" tabIndex={-1} ref={dialogRef} onKeyDown={onDialogKey}>
+            <div className="banner banner-warn" role="alert">
+              <Icon name="alert" />
+              <p className="num">ลบสินค้าที่เก็บไว้ทั้งหมด {storedCount} ตัว? คลิป ประวัติค่าใช้จ่าย และการกันทำซ้ำ 14 วันจะยังอยู่</p>
+            </div>
+            <div className="dialog-actions">
+              <button className="btn" onClick={() => setConfirmClear(false)}>
+                ยกเลิก
+              </button>
+              <button className="btn btn-primary" onClick={() => void clearAllProducts()}>
+                ล้างสินค้าทั้งหมด
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {dialog && est && (
         <div className="scrim">
           <div className="dialog" role="dialog" aria-modal="true" aria-label="ยืนยันสร้างคลิป" tabIndex={-1} ref={dialogRef} onKeyDown={onDialogKey}>

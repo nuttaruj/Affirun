@@ -79,6 +79,13 @@ export async function upsertProducts(db: IDBDatabase, products: Product[], now: 
   return { added, updated };
 }
 
+/** Empties the products store in one transaction. Jobs and videos (clips, cost ledger) are not touched. */
+export async function clearProducts(db: IDBDatabase): Promise<void> {
+  const tx = db.transaction("products", "readwrite");
+  tx.objectStore("products").clear();
+  await done(tx);
+}
+
 export async function listProducts(db: IDBDatabase): Promise<StoredProduct[]> {
   return (await result(db.transaction("products").objectStore("products").getAll())) as StoredProduct[];
 }

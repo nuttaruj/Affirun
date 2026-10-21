@@ -41,6 +41,27 @@ export async function recordBatch(store: KeyValueStore, tabId: number, itemIds: 
   return batch;
 }
 
+export const clearBatches = (store: KeyValueStore) => store.set({ [BATCH_KEY]: {} });
+
+/** Confirmed "clear all" (runs in the panel, outside the background capture queue): products first, then the round counter and page batches, then reload the (validated) tab. */
+export async function clearAll(d: {
+  clearProducts: () => Promise<void>;
+  store: KeyValueStore;
+  reload: (tabId: number) => Promise<unknown>;
+  tabId: number | null;
+  now?: Date;
+}): Promise<{ reloaded: boolean; resetFailed: boolean }> {
+  await d.clearProducts(); // a rejection here propagates: nothing else ran, nothing is reloaded
+  let resetFailed = false;
+  try {
+    await resetRound(d.store, d.now);
+    await clearBatches(d.store);
+  } catch {
+    resetFailed = true; // the products are already gone, so the tab still reloads
+  }
+  return { reloaded: await refreshTab(d.reload, d.tabId), resetFailed };
+}
+
 /** A closed tab's batch is dead weight. */
 export async function pruneBatch(store: KeyValueStore, tabId: number): Promise<void> {
   const all = await getBatches(store);

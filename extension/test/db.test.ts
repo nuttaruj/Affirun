@@ -1,6 +1,6 @@
 import { IDBFactory } from "fake-indexeddb";
 import { describe, expect, it } from "vitest";
-import { getJob, getVideo, listJobs, listProducts, markClipped, openDb, putJob, putVideo, upsertProducts } from "../lib/db";
+import { clearProducts, getJob, getVideo, listJobs, listProducts, markClipped, openDb, putJob, putVideo, upsertProducts } from "../lib/db";
 import { normalize } from "../lib/research/shopee";
 import { select } from "../lib/research/score";
 import { DAY, NOW, at } from "./clock";
@@ -55,5 +55,17 @@ describe("db", () => {
     const v = await getVideo(db, "v1");
     expect(v?.blob.size).toBe(3);
     expect(await getVideo(db, "none")).toBeUndefined();
+  });
+
+  it("clearProducts empties products and leaves jobs and videos intact", async () => {
+    const db = await openDb("t", new IDBFactory());
+    await upsertProducts(db, products, NOW);
+    await putJob(db, { id: "j1", productId: "shopee:9000001", status: "done", createdAt: NOW.toISOString() });
+    await putVideo(db, { id: "v1", jobId: "j1", blob: new Blob(["abc"], { type: "video/mp4" }), createdAt: NOW.toISOString() });
+    expect(await listProducts(db)).toHaveLength(10);
+    await clearProducts(db);
+    expect(await listProducts(db)).toEqual([]);
+    expect(await listJobs(db)).toHaveLength(1);
+    expect((await getVideo(db, "v1"))?.blob.size).toBe(3);
   });
 });

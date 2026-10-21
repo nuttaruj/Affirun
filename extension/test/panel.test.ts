@@ -1,9 +1,11 @@
 import { IDBFactory } from "fake-indexeddb";
 import { describe, expect, it, vi } from "vitest";
-import { listProducts, openDb, upsertProducts } from "../lib/db";
+import { clipCooldowns, withCooldown } from "../lib/clip/cooldown";
+import { clearProducts, listProducts, openDb, putJob, putVideo, upsertProducts } from "../lib/db";
+import { normalize } from "../lib/research/shopee";
 import { select } from "../lib/research/score";
-import { createCaptureHandler, getBatch, refreshTab, syncPanelForTab, viewCandidates, wirePanel, type KeyValueStore } from "../lib/sink";
-import { NOW } from "./clock";
+import { clearAll, createCaptureHandler, getBatch, recordBatch, resetRound, refreshTab, syncPanelForTab, viewCandidates, wirePanel, type KeyValueStore } from "../lib/sink";
+import { DAY, NOW } from "./clock";
 import fixture from "./fixtures/shopee-product-list.json" with { type: "json" };
 
 const list = fixture.data.list;
@@ -146,5 +148,86 @@ describe("background wiring", () => {
     expect(() => bad.syncAll()).not.toThrow();
     await flush();
     expect(bad.setOptions).not.toHaveBeenCalled();
+  });
+});
+
+describe("clear all", () => {
+  it("clears products, then resets round and batches, then reloads the given tab", async () => {
+    const db = await openDb("c", new IDBFactory());
+    const store = memStore();
+    const handle = createCaptureHandler({ selfId: "me", save: (p, now) => upsertProducts(db, p, now), notify: vi.fn(), store, now: () => NOW });
+    await handle({ type: "capture", items: list, listParams: {} }, sender(1));
+    await handle({ type: "capture", items: list, listParams: {} }, sender(2));
+    const order: string[] = [];
+    const later = new Date(NOW.getTime() + 1000);
+    const reload = vi.fn(async (id: number) => void order.push(`reload:${id}`));
+    const ok = await clearAll({
+      clearProducts: async () => {
+        await clearProducts(db);
+        order.push("clear");
+      },
+      store,
+      reload,
+      tabId: 1,
+      now: later,
+    });
+    expect(ok).toEqual({ reloaded: true, resetFailed: false });
+    expect(order).toEqual(["clear", "reload:1"]);
+    expect(await listProducts(db)).toEqual([]);
+    expect(await getBatch(store, 1)).toBeNull();
+    expect(await getBatch(store, 2)).toBeNull();
+    expect((await store.get("affirun:roundStart"))["affirun:roundStart"]).toBe(later.toISOString());
+  });
+
+  it("without a bound tab it still clears and reloads nothing; not calling it (cancel) deletes nothing", async () => {
+    const db = await openDb("d", new IDBFactory());
+    const store = memStore();
+    const handle = createCaptureHandler({ selfId: "me", save: (p, now) => upsertProducts(db, p, now), notify: vi.fn(), store, now: () => NOW });
+    await handle({ type: "capture", items: list, listParams: {} }, sender(1));
+    const reload = vi.fn();
+    expect(await listProducts(db)).toHaveLength(10); // cancel path: clearAll never runs
+    expect(await getBatch(store, 1)).not.toBeNull();
+    expect(await clearAll({ clearProducts: () => clearProducts(db), store, reload, tabId: null })).toEqual({ reloaded: false, resetFailed: false });
+    expect(reload).not.toHaveBeenCalled();
+    expect(await listProducts(db)).toEqual([]);
+  });
+
+  it("a failing clearProducts rejects before any reset or reload", async () => {
+    const store = memStore();
+    await resetRound(store, NOW);
+    await recordBatch(store, 1, ["shopee:1"]);
+    const reload = vi.fn();
+    await expect(clearAll({ clearProducts: () => Promise.reject(new Error("db locked")), store, reload, tabId: 1, now: new Date(NOW.getTime() + 5000) })).rejects.toThrow("db locked");
+    expect(reload).not.toHaveBeenCalled();
+    expect((await store.get("affirun:roundStart"))["affirun:roundStart"]).toBe(NOW.toISOString());
+    expect((await getBatch(store, 1))?.itemIds).toEqual(["shopee:1"]);
+  });
+
+  it("session writes failing after the clear still reload and report resetFailed", async () => {
+    const store: KeyValueStore = { get: async () => ({}), set: async () => Promise.reject(new Error("quota")) };
+    const cleared = vi.fn().mockResolvedValue(undefined);
+    const reload = vi.fn().mockResolvedValue(undefined);
+    expect(await clearAll({ clearProducts: cleared, store, reload, tabId: 4 })).toEqual({ reloaded: true, resetFailed: true });
+    expect(cleared).toHaveBeenCalledTimes(1);
+    expect(reload).toHaveBeenCalledExactlyOnceWith(4);
+  });
+
+  it("the 14-day cooldown survives clearing products (it comes from jobs)", async () => {
+    const db = await openDb("cd", new IDBFactory());
+    const { products } = normalize(fixture, NOW);
+    await upsertProducts(db, products, NOW);
+    const id = products[0]!.id;
+    const job = (over: Record<string, unknown>) => ({ id: "j", productId: id, itemId: products[0]!.itemId, status: "done", state: "done", createdAt: NOW.toISOString(), segments: [], seconds: 20, requestedSeconds: 20, costUsd: 1, costEstimated: true, ...over });
+    await putJob(db, job({}) as never);
+    await putVideo(db, { id: "j", jobId: "j", blob: new Blob(["x"]), createdAt: NOW.toISOString() });
+    await putJob(db, job({ id: "gone", dismissed: true, productId: products[1]!.id }) as never);
+    await clearProducts(db);
+    await upsertProducts(db, products, new Date(NOW.getTime() + DAY)); // re-captured a day later
+    const soon = new Date(NOW.getTime() + 2 * DAY);
+    const ranked = select(withCooldown(await listProducts(db), await clipCooldowns(db)), { perShop: Infinity, now: soon });
+    expect(ranked.some((r) => r.product.id === id)).toBe(false);
+    expect(ranked.some((r) => r.product.id === products[1]!.id)).toBe(true); // dismissed clip: no cooldown
+    const later = select(withCooldown(await listProducts(db), await clipCooldowns(db)), { perShop: Infinity, now: new Date(NOW.getTime() + 15 * DAY) });
+    expect(later.some((r) => r.product.id === id)).toBe(true);
   });
 });
