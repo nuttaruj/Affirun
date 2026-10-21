@@ -10,7 +10,7 @@ const memStore = (): KeyValueStore => {
   const m: Record<string, unknown> = {};
   return { get: async () => ({ ...m }), set: async (i) => void Object.assign(m, i) };
 };
-const goodSender = { id: "me", tab: { url: "https://affiliate.shopee.co.th/offer/product_offer" } };
+const goodSender = { id: "me", tab: { id: 7, url: "https://affiliate.shopee.co.th/offer/product_offer" } };
 
 async function setup() {
   const db = await openDb("t", new IDBFactory());
@@ -24,11 +24,11 @@ describe("capture handler (background)", () => {
   it("normalizes, upserts, sets the round start once and notifies the panel", async () => {
     const { db, notify, store, handle } = await setup();
     expect(await handle({ type: "capture", items: list, listParams: {} }, goodSender)).toBe(true);
-    expect(notify).toHaveBeenCalledWith({ type: "captured", added: 10, updated: 0, skipped: 1 });
+    expect(notify).toHaveBeenCalledWith(expect.objectContaining({ type: "captured", added: 10, updated: 0, skipped: 1, tabId: 7, batchId: 1 }));
     expect(await listProducts(db)).toHaveLength(10);
     expect(await getRoundStart(store)).toBe(NOW.toISOString());
     await handle({ type: "capture", items: list, listParams: {} }, goodSender);
-    expect(notify).toHaveBeenLastCalledWith({ type: "captured", added: 0, updated: 10, skipped: 1 });
+    expect(notify).toHaveBeenLastCalledWith(expect.objectContaining({ added: 0, updated: 10, skipped: 1, tabId: 7, batchId: 2 }));
   });
 
   it("drops a message from another extension, another tab url, or a wrong shape", async () => {

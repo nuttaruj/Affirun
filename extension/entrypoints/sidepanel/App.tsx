@@ -19,7 +19,7 @@ import {
   testGeminiKey,
   type Provider,
 } from "../../lib/settings";
-import { getRoundStart, resetRound } from "../../lib/sink";
+import { getBatch, getRoundStart, isAffiliateUrl, refreshTab, resetRound, viewCandidates, type ViewMode } from "../../lib/sink";
 import { CLIP_LENGTHS, confirmText, createClipController, fmtUsd, type ClipController } from "./clips";
 import type { Product } from "../../lib/research/shopee";
 
@@ -28,15 +28,29 @@ async function findShopeeTab(): Promise<number | null> {
   return tabs.find((t) => t.id !== undefined)?.id ?? null;
 }
 
+// Full-page view is opened as sidepanel.html?view=full&tab=<affiliate tab id>; the side panel itself has no params.
+const pageParams = new URLSearchParams(typeof location === "undefined" ? "" : location.search);
+const IS_FULL = pageParams.get("view") === "full";
+const FIXED_TAB = /^\d+$/.test(pageParams.get("tab") ?? "") ? Number(pageParams.get("tab")) : null;
+
+/** The affiliate tab this view is bound to: the one in the URL (full page), else the active tab, else any affiliate tab. */
+async function resolveTab(): Promise<number | null> {
+  if (IS_FULL && FIXED_TAB !== null) return FIXED_TAB;
+  const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (active?.id !== undefined && isAffiliateUrl(active.url)) return active.id;
+  return findShopeeTab();
+}
+
 let dbPromise: Promise<IDBDatabase> | null = null;
 const getDb = () => (dbPromise ??= openDb());
 
-async function rank(): Promise<{ rows: Ranked[]; roundCount: number; lastAt: string | null }> {
+async function rank(mode: ViewMode, tabId: number | null): Promise<{ rows: Ranked[]; roundCount: number; lastAt: string | null }> {
   const all = await listProducts(await getDb());
+  const batch = tabId === null ? null : await getBatch(chrome.storage.session, tabId);
   const start = await getRoundStart(chrome.storage.session);
   const inRound = start === null ? [] : all.filter((p) => p.lastSeenAt >= start);
   const lastAt = inRound.reduce<string | null>((m, p) => (m === null || p.lastSeenAt > m ? p.lastSeenAt : m), null);
-  return { rows: select(all, { top: 10 }), roundCount: inRound.length, lastAt };
+  return { rows: select(viewCandidates(all, mode, batch), { perShop: Infinity }), roundCount: inRound.length, lastAt };
 }
 
 export function App() {
@@ -47,6 +61,10 @@ export function App() {
   const [roundCount, setRoundCount] = useState(0);
   const [lastAt, setLastAt] = useState<string | null>(null);
   const [hasTab, setHasTab] = useState<boolean | null>(null);
+  const [mode, setMode] = useState<ViewMode>("page");
+  const [refreshing, setRefreshing] = useState(false);
+  const modeRef = useRef<ViewMode>("page");
+  const tabRef = useRef<number | null>(null);
   const [, setTick] = useState(0);
   const [dialog, setDialog] = useState<{ product: Product; seconds: number } | null>(null);
   const clipsRef = useRef<ClipController | null>(null);
@@ -65,7 +83,7 @@ export function App() {
     void getOpenRouterKey().then(setOrKey);
     void getOpenRouterModel().then(setOrModel);
     const reload = () => {
-      void rank().then(
+      void rank(modeRef.current, tabRef.current).then(
         (r) => {
           setRows(r.rows);
           setRoundCount(r.roundCount);
@@ -75,22 +93,40 @@ export function App() {
         () => setStatus("อ่านรายการสินค้าที่บันทึกไว้ไม่สำเร็จ"),
       );
     };
-    const checkTab = () => void findShopeeTab().then((id) => setHasTab(id !== null), () => setHasTab(null));
+    const checkTab = () =>
+      void resolveTab().then(
+        (id) => {
+          setHasTab(id !== null);
+          if (id !== tabRef.current) {
+            tabRef.current = id;
+            reload();
+          }
+        },
+        () => setHasTab(null),
+      );
     const onMsg = (m: CapturedMessage, sender: chrome.runtime.MessageSender) => {
       if (sender.id !== chrome.runtime.id || m?.type !== "captured") return false;
+      if (m.tabId === tabRef.current) setRefreshing(false);
       reload();
       return false;
+    };
+    // The reloaded page finished loading: stop waiting even if it fetched no product list.
+    const onTabUpdated = (id: number, change: { status?: string }) => {
+      if (id === tabRef.current && change.status === "complete") setRefreshing(false);
+      checkTab();
     };
     reloadRef.current = reload;
     reload();
     checkTab();
     chrome.runtime.onMessage.addListener(onMsg);
-    chrome.tabs.onUpdated.addListener(checkTab);
+    chrome.tabs.onUpdated.addListener(onTabUpdated);
     chrome.tabs.onRemoved.addListener(checkTab);
+    chrome.tabs.onActivated.addListener(checkTab);
     return () => {
       chrome.runtime.onMessage.removeListener(onMsg);
-      chrome.tabs.onUpdated.removeListener(checkTab);
+      chrome.tabs.onUpdated.removeListener(onTabUpdated);
       chrome.tabs.onRemoved.removeListener(checkTab);
+      chrome.tabs.onActivated.removeListener(checkTab);
     };
   }, []);
 
@@ -173,12 +209,54 @@ export function App() {
     reloadRef.current();
   };
 
+  const pickMode = (m: ViewMode) => {
+    modeRef.current = m;
+    setMode(m);
+    reloadRef.current();
+  };
+
+  // Refresh only reloads the affiliate tab; the page refetches by itself and the capture hears it.
+  const refresh = async () => {
+    setRefreshing(true);
+    try {
+      const id = tabRef.current ?? (await resolveTab());
+      if (!(await refreshTab((t) => chrome.tabs.reload(t), id))) {
+        setRefreshing(false);
+        setStatus("ไม่พบแท็บ affiliate.shopee.co.th กรุณาเปิดและเข้าสู่ระบบก่อน");
+      }
+    } catch {
+      setRefreshing(false);
+      setStatus("โหลดหน้าใหม่ไม่สำเร็จ แท็บอาจถูกปิดไปแล้ว");
+    }
+  };
+
+  const openFull = () => {
+    const q = tabRef.current === null ? "" : `&tab=${tabRef.current}`;
+    void chrome.tabs.create({ url: chrome.runtime.getURL(`/sidepanel.html?view=full${q}` as "/sidepanel.html") });
+  };
+
   const clips = clipsRef.current;
   const est = dialog && clips ? (provider === "openrouter" ? estimateOpenRouter(orInfo, dialog.seconds) : clips.estimate(dialog.seconds)) : null;
 
   return (
     <main style={{ fontFamily: "sans-serif", padding: 8, fontSize: 13 }}>
       <h1 style={{ fontSize: 16 }}>Affirun</h1>
+      <p>
+        <button onClick={() => void refresh()}>รีเฟรช</button>{" "}
+        <button aria-pressed={mode === "page"} onClick={() => pickMode("page")}>
+          หน้านี้
+        </button>{" "}
+        <button aria-pressed={mode === "all"} onClick={() => pickMode("all")}>
+          ทั้งหมด
+        </button>
+        {!IS_FULL && (
+          <>
+            {" "}
+            <button onClick={openFull}>ขยายเต็มหน้า</button>
+          </>
+        )}
+      </p>
+      {refreshing && <p role="status">กำลังโหลดหน้าใหม่…</p>}
       <fieldset>
         <legend>ตั้งค่า</legend>
         <label>
@@ -229,7 +307,7 @@ export function App() {
         เก็บแล้ว {roundCount} ตัวในรอบนี้{lastAt ? ` · เก็บล่าสุด ${new Date(lastAt).toLocaleTimeString("th-TH")}` : ""}{" "}
         <button onClick={() => void newRound()}>เริ่มรอบใหม่</button>
       </p>
-      {hasTab && roundCount === 0 && <p>ยังไม่พบข้อมูลสินค้าจากหน้านี้</p>}
+      {hasTab && rows.length === 0 && <p>{mode === "page" ? "ยังไม่พบข้อมูลสินค้าจากหน้านี้ ลองกดรีเฟรช" : "ยังไม่มีสินค้าที่เก็บไว้"}</p>}
       <p role="status">{status}</p>
       {rows.length > 0 && (
         <table>
