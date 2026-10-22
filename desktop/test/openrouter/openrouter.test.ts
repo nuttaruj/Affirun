@@ -46,6 +46,10 @@ describe("catalog helpers", () => {
     expect(selectableDurations(wan)).toEqual([10, 30]);
     // Without the audio flag the same plain price says nothing about audio.
     expect(selectableModels([{ ...wan, generate_audio: false }])).toEqual([]);
+    // Off the allowlist a plain price is a no-audio rate (Kling: plain 0.112 vs with_audio 0.168): unknown, not selectable.
+    expect(estimateCost({ ...wan, id: "kwaivgi/kling-video-o1", pricing_skus: { duration_seconds: 0.112 } }, 10, "720p")).toBeNull();
+    // Any audio-named key means the plain rate is not the audio price, whatever it is called.
+    expect(estimateCost({ ...wan, pricing_skus: { duration_seconds_720p: 0.1, duration_seconds_no_audio_720p: 0.05 } }, 10, "720p")).toBeNull();
     // A with/without split that lacks the with-audio side stays unknown, even next to a plain rate.
     expect(estimateCost({ ...wan, pricing_skus: { duration_seconds_720p: 0.1, duration_seconds_without_audio_720p: 0.05 } }, 10, "720p")).toBeNull();
   });
@@ -56,6 +60,9 @@ describe("catalog helpers", () => {
     expect(pickResolution(m(["480p", "1080p", "768p"]))).toBe("768p");
     expect(pickResolution(m(["2K"]))).toBe("2K");
     expect(pickResolution(m(["480p"]))).toBeNull();
+    expect(pickResolution(m(["480P", "720P"]))).toBe("720p");
+    // "2K" in the catalog, "_2k" in the price keys.
+    expect(estimateCost({ ...m(["2K"]), pricing_skus: { duration_seconds_with_audio_2k: 0.3, duration_seconds_with_audio: 0.1 } }, 10, "2K")).toBeCloseTo(3, 6);
     expect(selectableModels([m(["480p"])])).toEqual([]);
   });
 

@@ -57,7 +57,7 @@ const linesOf = (r: string): number => {
  */
 export const pickResolution = (info: VideoModelInfo): string | null => {
   const r = info.supported_resolutions;
-  if (!r || r.length === 0 || r.includes(PREFERRED_RESOLUTION)) return PREFERRED_RESOLUTION;
+  if (!r || r.length === 0 || r.some((x) => x.trim().toLowerCase() === PREFERRED_RESOLUTION)) return PREFERRED_RESOLUTION;
   const ok = r.filter((x) => linesOf(x) >= 720).sort((a, b) => linesOf(a) - linesOf(b));
   return ok[0] ?? null;
 };
@@ -76,19 +76,26 @@ export function unsupportedReason(info: VideoModelInfo | undefined, model: strin
 }
 
 /**
+ * Models whose single plain `duration_seconds_<res>` price includes the audio they always generate. Allowlisted by id:
+ * on other families the plain key is the no-audio rate (Kling lists plain 0.112 next to with_audio 0.168).
+ * Wan 3.0: audio rides in the same pass at no extra charge, $0.10/s at 720p (Alibaba Model Studio and resellers, 2026-10-22).
+ */
+export const PLAIN_PRICE_INCLUDES_AUDIO: readonly string[] = ["alibaba/wan-3.0", "alibaba/wan-3.0-prime"];
+
+/**
  * USD estimate for a clip WITH audio from pricing_skus; null when the audio price is unknown (→ not selectable).
- * A `duration_seconds_with_audio` rate wins. A model that generates audio and lists one plain `duration_seconds` rate,
- * with no with/without-audio split, has audio in that price (alibaba/wan-3.0, 2026-10-22); a split with only the
- * without-audio side stays unknown. `cents_per_*` keys are cents; others are USD.
+ * A `duration_seconds_with_audio` rate wins; an allowlisted model with no audio-named key at all uses its plain rate.
+ * `cents_per_*` keys are cents; others are USD.
  */
 export function estimateCost(info: VideoModelInfo, duration: number, resolution: string | null): number | null {
   if (resolution === null) return null;
+  const res = resolution.toLowerCase();
   const skus = info.pricing_skus ?? {};
   // A blank string would coerce to 0 and underestimate; treat it as absent.
   const val = (k: string) => (k in skus && String(skus[k]).trim() !== "" ? Number(skus[k]) : NaN);
-  const split = Object.keys(skus).some((k) => /with(out)?_audio/.test(k));
-  const keys = [`duration_seconds_with_audio_${resolution}`, "duration_seconds_with_audio"];
-  if (!split && canGenerateAudio(info)) keys.push(`duration_seconds_${resolution}`, "duration_seconds");
+  const keys = [`duration_seconds_with_audio_${res}`, "duration_seconds_with_audio"];
+  const audioNamed = Object.keys(skus).some((k) => /audio/i.test(k));
+  if (!audioNamed && canGenerateAudio(info) && PLAIN_PRICE_INCLUDES_AUDIO.includes(info.id)) keys.push(`duration_seconds_${res}`, "duration_seconds");
   const rate = keys.map(val).find(Number.isFinite);
   if (rate === undefined) return null;
   const imageKey = Object.keys(skus).find((k) => /image_input/.test(k));
