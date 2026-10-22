@@ -1,0 +1,14 @@
+appId: app.affirun.desktop
+productName: Affirun
+directories:
+  output: dist
+  buildResources: build
+files:
+  - out/**
+  - package.json
+mac:
+  target: dir
+  category: public.app-category.productivity
+  # Unsigned for now: a local build carries no quarantine flag, so it opens without the Gatekeeper prompt.
+  identity: null
+  icon: build/icon.png
