@@ -216,6 +216,17 @@ export function App() {
         )}
         {settingsOpen && settings && <Settings settings={settings} onSettings={setSettings} catalog={catalog} onCatalog={setCatalog} />}
 
+        {clips.views.length > 0 && (
+          <section aria-label="คลิป" className="clips-top">
+            <h2>คลิป</h2>
+            <ul className="clips">
+              {clips.views.map((v) => (
+                <ClipCard key={v.productId} v={v} snap={clips} />
+              ))}
+            </ul>
+          </section>
+        )}
+
         {snap.lastAt && <p className="muted">เก็บล่าสุด {new Date(snap.lastAt).toLocaleTimeString("th-TH")}</p>}
         {snap.rows.length > 0 && (
           <div className="row">
@@ -246,7 +257,7 @@ export function App() {
                   title={settings && !keySet ? "ใส่ API key ในตั้งค่าก่อน" : undefined}
                   onClick={() => openDialog(r.product)}
                 >
-                  สร้างคลิป
+                  {clips.busy.includes(r.product.id) ? "กำลังสร้าง…" : "สร้างคลิป"}
                 </button>
                 {selected.includes(r.product.id) && (
                   <button className="btn btn-sm" onClick={() => openTweak(r.product)}>
@@ -277,16 +288,6 @@ export function App() {
           />
         )}
 
-        {clips.views.length > 0 && (
-          <section aria-label="คลิป">
-            <h2>คลิป</h2>
-            <ul className="clips">
-              {clips.views.map((v) => (
-                <ClipCard key={v.productId} v={v} snap={clips} />
-              ))}
-            </ul>
-          </section>
-        )}
         <p className="footer-cost num">ค่าใช้จ่ายรวมโดยประมาณ {fmtUsd(clips.totalCostUsd)}</p>
       </aside>
 
