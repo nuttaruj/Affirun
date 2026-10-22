@@ -21,6 +21,8 @@ export interface ProductRow {
   reason: string;
   /** When the product was last turned into a clip, or null. */
   clippedAt: string | null;
+  firstSeenAt: string;
+  lastSeenAt: string;
   product: Product;
 }
 
@@ -96,7 +98,7 @@ export class ProductStore {
 
   /**
    * `cooldowns` (product id -> when it was last made into a clip) replaces the stored `clippedAt`: the clip jobs are the source of truth,
-   * so deleting a clip frees its product again. Without it the stored value is used.
+   * so deleting a clip clears the flag. Without it the stored value is used.
    */
   snapshot(cooldowns?: ReadonlyMap<string, string>): Promise<ProductsSnapshot> {
     return this.serial(async () => {
@@ -104,8 +106,12 @@ export class ProductStore {
       const all = [...this.items.values()].map((p) => (cooldowns ? { ...p, clippedAt: cooldowns.get(p.id) ?? null } : p));
       const inRound = all.filter((p) => p.lastSeenAt >= this.roundStart);
       const lastAt = inRound.reduce<string | null>((m, p) => (m === null || p.lastSeenAt > m ? p.lastSeenAt : m), null);
-      const ranked: Ranked[] = select(all, { perShop: Infinity });
-      const rows = ranked.map((r, i) => ({ rank: i + 1, score: r.score, reason: r.reason, clippedAt: (r.product as StoredProduct).clippedAt ?? null, product: stripStored(r.product as StoredProduct) }));
+      // cooldownDays 0: a clipped product stays in the list (flagged by clippedAt) so the screen can filter on it.
+      const ranked: Ranked[] = select(all, { perShop: Infinity, cooldownDays: 0 });
+      const rows = ranked.map((r, i): ProductRow => {
+        const stored = r.product as StoredProduct;
+        return { rank: i + 1, score: r.score, reason: r.reason, clippedAt: stored.clippedAt ?? null, firstSeenAt: stored.firstSeenAt, lastSeenAt: stored.lastSeenAt, product: stripStored(stored) };
+      });
       return { rows, roundCount: inRound.length, total: all.length, lastAt };
     });
   }

@@ -31,15 +31,26 @@ describe("ProductStore", () => {
     expect(Object.keys(list[0]!)).not.toContain("clippedAt");
   });
 
-  it("a product with a clip cooldown drops out of the ranking, and comes back when the cooldown is gone", async () => {
+  it("a product with a clip stays in the list flagged with clippedAt, and the flag goes when the clip is gone", async () => {
     const store = new ProductStore(memoryIO(), T0);
     await store.upsert(products, T0);
     const all = await store.snapshot();
     const top = all.rows[0]!.product.id;
-    const hidden = await store.snapshot(new Map([[top, new Date().toISOString()]]));
-    expect(hidden.rows.map((r) => r.product.id)).not.toContain(top);
-    expect(hidden.rows).toHaveLength(all.rows.length - 1);
-    expect((await store.snapshot(new Map())).rows).toHaveLength(all.rows.length);
+    const at = new Date().toISOString();
+    const flagged = await store.snapshot(new Map([[top, at]]));
+    expect(flagged.rows).toHaveLength(all.rows.length);
+    expect(flagged.rows.find((r) => r.product.id === top)!.clippedAt).toBe(at);
+    expect(flagged.rows.filter((r) => r.clippedAt !== null)).toHaveLength(1);
+    expect((await store.snapshot(new Map())).rows.every((r) => r.clippedAt === null)).toBe(true);
+  });
+
+  it("each row carries when the product was first and last seen", async () => {
+    const store = new ProductStore(memoryIO(), T0);
+    await store.upsert(products, T0);
+    const id = (await store.snapshot()).rows[0]!.product.id;
+    await store.upsert(products.filter((p) => p.id === id), T1);
+    const row = (await store.snapshot()).rows.find((r) => r.product.id === id)!;
+    expect([row.firstSeenAt, row.lastSeenAt]).toEqual([T0.toISOString(), T1.toISOString()]);
   });
 
   it("ranks by the ported score and drops products that cannot be scored", async () => {

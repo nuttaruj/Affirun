@@ -28,7 +28,7 @@ export interface ScanDeps {
   target?: number;
 }
 
-const STOP_TEXT: Record<string, string> = {
+export const STOP_TEXT:Record<string, string> = {
   enough: "อ่านสินค้าล่าสุดครบ 100 ตัวแล้ว",
   lastPage: "หมดหน้าแล้ว",
   pageCap: "สแกนครบ 30 หน้าแล้ว จึงหยุด (เพดานต่อรอบ)",

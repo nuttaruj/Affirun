@@ -1,17 +1,20 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { PLATFORMS, TAB_LABEL, type Platform } from "../core/platforms";
+import { TAB_LABEL, type Platform } from "../core/platforms";
 import { estimate } from "../core/clip/cost";
-import { CLIP_LENGTHS, confirmText, fmtUsd } from "../core/clip/format";
+import { CLIP_LENGTHS, confirmText } from "../core/clip/format";
 import type { QueueItem } from "../core/clip/queue";
 import type { ClipsSnapshot, ScanState, SettingsView, TabsState } from "../core/ipc";
+import { isPage, type Page } from "../core/layout";
 import { estimateOpenRouter } from "../core/openrouter/estimate";
 import { selectableDurations, type VideoModelInfo } from "../core/openrouter/video";
 import type { Product } from "../core/research/shopee";
 import type { ProductsSnapshot } from "../core/store/productStore";
 import { SCENES, TEXT_STYLES, TONES } from "../core/style/catalog";
-import { ClipCard, QueueBar } from "./Clips";
-import { ProductCard } from "./ProductCard";
+import { ClipsPage } from "./Clips";
+import { ProductsPage } from "./ProductsPage";
 import { Choices, Settings } from "./Settings";
+import { AccountPage, Sidebar, StatusStrip } from "./Shell";
+import { statusOf, type Alert, type ClipFilter } from "./model";
 import { listenForOverlay } from "./overlayHost";
 import { cleanTweak, labelOf, summaryOf, type Tweak } from "./styleText";
 
@@ -26,14 +29,28 @@ const EMPTY_CLIPS: ClipsSnapshot = {
   totalCostUsd: 0,
 };
 
+const PAGE_KEY = "affirun.page";
+/** The last page of this session (sessionStorage: it survives a reload, not a restart). */
+const loadPage = (): Page => {
+  try {
+    const v = window.sessionStorage.getItem(PAGE_KEY);
+    return isPage(v) ? v : "products";
+  } catch {
+    return "products";
+  }
+};
+
 export function App() {
+  const [page, setPageState] = useState<Page>(loadPage);
+  const [clipFilter, setClipFilter] = useState<ClipFilter>("all");
+  const [openClip, setOpenClip] = useState<string | null>(null);
+  const [openProduct, setOpenProduct] = useState<string | null>(null);
   const [tabs, setTabs] = useState<TabsState>({ active: "shopee", notice: null });
   const [snap, setSnap] = useState<ProductsSnapshot>(EMPTY);
   const [scan, setScan] = useState<ScanState>({ running: false, page: 0, newCount: 0, seenCount: 0, target: 100, reason: null });
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [clips, setClips] = useState<ClipsSnapshot>(EMPTY_CLIPS);
   const [catalog, setCatalog] = useState<VideoModelInfo[]>([]);
-  const [settingsOpen, setSettingsOpen] = useState(false);
   /** Product ids in the order they were ticked. */
   const [selected, setSelected] = useState<string[]>([]);
   const [tweaks, setTweaks] = useState<Record<string, Tweak>>({});
@@ -65,6 +82,25 @@ export function App() {
       offOverlay();
     };
   }, []);
+
+  // Main shows the embedded browser on the account page only; it learns the page here (also once at start).
+  useEffect(() => {
+    void window.affirun.setPage(page);
+    try {
+      window.sessionStorage.setItem(PAGE_KEY, page);
+    } catch {
+      /* storage unavailable: the page just is not remembered */
+    }
+  }, [page]);
+  const go = (p: Page) => {
+    setOpenProduct(null);
+    setOpenClip(null);
+    setPageState(p);
+  };
+  const onAlert = (a: Alert) => {
+    if (a.clipFilter) setClipFilter(a.clipFilter);
+    go(a.page);
+  };
 
   const logout = (p: Platform) => {
     if (window.confirm(`ออกจากระบบ ${TAB_LABEL[p]}?`)) void window.affirun.logout(p);
@@ -162,134 +198,60 @@ export function App() {
   };
 
   const est = dialog ? (provider === "openrouter" ? estimateOpenRouter(orInfo, dialog.seconds) : estimate(dialog.seconds)) : null;
-  const q = clips.queue;
+  const status = statusOf(scan, clips.views);
 
   return (
     <div className="shell">
-      <div className="tabbar">
-        {PLATFORMS.map((p) => (
-          <div key={p} className={`tab${tabs.active === p ? " active" : ""}`}>
-            <button className="tab-main" onClick={() => void window.affirun.selectTab(p)}>
-              {TAB_LABEL[p]}
-            </button>
-            <button className="tab-logout" title={`ออกจากระบบ ${TAB_LABEL[p]}`} onClick={() => logout(p)}>
-              ออกจากระบบ
-            </button>
-          </div>
-        ))}
-      </div>
-      <aside className="panel">
-        <header>
-          <h1>สินค้า</h1>
-          <span className="chip">รอบนี้ {snap.roundCount} ตัว</span>
-          <span className="muted">ทั้งหมด {snap.total}</span>
-          <button className="btn btn-sm" aria-expanded={settingsOpen} aria-controls="settings-panel" onClick={() => setSettingsOpen((o) => !o)}>
-            ตั้งค่า
-          </button>
-        </header>
-        {tabs.notice && <p className="notice">{tabs.notice}</p>}
-        <div className="row">
-          {scan.running ? (
-            <button className="btn btn-sm" onClick={() => void window.affirun.stopScan()}>
-              หยุดสแกน
-            </button>
-          ) : (
-            <button className="btn btn-primary btn-sm" onClick={() => void window.affirun.startScan()}>
-              สแกน
-            </button>
-          )}
-          {(scan.running || scan.page > 0) && (
-            <span className="muted">
-              หน้า {scan.page} · อ่าน {scan.seenCount}/{scan.target} · ใหม่ {scan.newCount}
-            </span>
-          )}
-        </div>
-        {!scan.running && scan.reason && <p className="notice">สแกนหยุด: {scan.reason}</p>}
-
-        {!settingsOpen && settings && !keySet && (
-          <div className="banner">
-            <p>ยังไม่ได้ตั้งค่า API key สำหรับสร้างคลิป</p>
-            <button className="btn btn-primary btn-sm" onClick={() => setSettingsOpen(true)}>
-              ไปตั้งค่า
-            </button>
-          </div>
-        )}
-        {settingsOpen && settings && <Settings settings={settings} onSettings={setSettings} catalog={catalog} onCatalog={setCatalog} />}
-
-        {clips.views.length > 0 && (
-          <section aria-label="คลิป" className="clips-top">
-            <h2>คลิป</h2>
-            <ul className="clips">
-              {clips.views.map((v) => (
-                <ClipCard key={v.productId} v={v} snap={clips} />
-              ))}
-            </ul>
-          </section>
-        )}
-
-        {snap.lastAt && <p className="muted">เก็บล่าสุด {new Date(snap.lastAt).toLocaleTimeString("th-TH")}</p>}
-        {snap.rows.length > 0 && (
-          <div className="row">
-            <button className="btn btn-sm" onClick={() => setSelected(snap.rows.map((r) => r.product.id))}>
-              เลือกทั้งหมด
-            </button>
-            <button
-              className="btn btn-sm"
-              disabled={sel.length === 0}
-              onClick={() => {
-                dropTweaks(selected);
-                setSelected([]);
-              }}
-            >
-              ล้างที่เลือก
-            </button>
-          </div>
-        )}
-        {snap.rows.length === 0 ? (
-          <p className="muted">ล็อกอิน Shopee affiliate ในแท็บซ้าย แล้วเลื่อนหน้าสินค้า</p>
-        ) : (
-          <ol className="rows">
-            {snap.rows.map((r) => (
-              <ProductCard key={r.product.id} product={r.product} reason={r.reason} clipped={r.clippedAt !== null} picked={selected.includes(r.product.id)} onPick={() => toggle(r.product.id)}>
-                <button
-                  className="btn btn-primary btn-sm"
-                  disabled={!settings || !keySet || !orReady || isBusy(r.product.id)}
-                  title={settings && !keySet ? "ใส่ API key ในตั้งค่าก่อน" : undefined}
-                  onClick={() => openDialog(r.product)}
-                >
-                  {clips.busy.includes(r.product.id) ? "กำลังสร้าง…" : "สร้างคลิป"}
-                </button>
-                {selected.includes(r.product.id) && (
-                  <button className="btn btn-sm" onClick={() => openTweak(r.product)}>
-                    ปรับสไตล์
-                  </button>
-                )}
-                {tweaks[r.product.id] && <span className="badge">ปรับเอง</span>}
-              </ProductCard>
-            ))}
-          </ol>
-        )}
-
-        {clips.notice && (
-          <p role="status" className="status-line">
-            {clips.notice}
-          </p>
-        )}
-        {defaults && (sel.length > 0 || q.running || q.pending > 0 || q.total > 0) && (
-          <QueueBar
-            snap={clips}
-            selectedCount={sel.length}
-            summary={summaryOf(defaults)}
-            titleOf={titleOf}
-            canStart={orReady && keySet}
+      <Sidebar page={page} onGo={go} />
+      <StatusStrip status={status} costUsd={clips.totalCostUsd} notice={tabs.notice} onAlert={onAlert} />
+      <main className="content">
+        {page === "products" && (
+          <ProductsPage
+            snap={snap}
+            scan={scan}
+            clips={clips}
+            settings={settings}
+            defaults={defaults}
+            keySet={keySet}
+            orReady={orReady}
             lenBad={lenBad}
-            note={startNote}
-            onStart={() => void startQueue()}
+            selected={sel}
+            tweaks={tweaks}
+            startNote={startNote}
+            summary={defaults ? summaryOf(defaults) : ""}
+            openId={openProduct}
+            setOpenId={setOpenProduct}
+            isBusy={isBusy}
+            titleOf={titleOf}
+            go={go}
+            onToggle={toggle}
+            onSelect={setSelected}
+            onClearSelected={() => {
+              dropTweaks(selected);
+              setSelected([]);
+            }}
+            onMake={openDialog}
+            onTweak={openTweak}
+            onStartQueue={() => void startQueue()}
           />
         )}
-
-        <p className="footer-cost num">ค่าใช้จ่ายรวมโดยประมาณ {fmtUsd(clips.totalCostUsd)}</p>
-      </aside>
+        {page === "clips" && (
+          <ClipsPage
+            snap={clips}
+            filter={clipFilter}
+            setFilter={setClipFilter}
+            openId={openClip}
+            setOpenId={setOpenClip}
+            hasProduct={(id) => rowIds.has(id)}
+            onJump={(id) => {
+              go("products");
+              setOpenProduct(id);
+            }}
+          />
+        )}
+        {page === "account" && <AccountPage active={tabs.active} onSelect={(p) => void window.affirun.selectTab(p)} onLogout={logout} />}
+        {page === "settings" && (settings ? <Settings settings={settings} onSettings={setSettings} catalog={catalog} onCatalog={setCatalog} /> : <p className="empty">กำลังโหลดการตั้งค่า ...</p>)}
+      </main>
 
       {dialog && est && defaults && (
         <div className="scrim">

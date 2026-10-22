@@ -1,6 +1,7 @@
 import type { ClipView, QueueView } from "./clip/controller";
 import type { QueueItem } from "./clip/queue";
 import type { VideoModelInfo } from "./openrouter/video";
+import type { Page } from "./layout";
 import type { Overlay } from "./plan/schema";
 import type { Platform } from "./platforms";
 import type { KeyTestResult } from "./gemini/keytest";
@@ -14,6 +15,7 @@ export const CH = {
   sessionLogout: "session:logout",
   tabSelect: "tab:select",
   tabsState: "tabs:state",
+  pageSet: "page:set",
   scanStart: "scan:start",
   scanStop: "scan:stop",
   scanState: "scan:state",
@@ -112,6 +114,8 @@ export interface AffirunApi {
   logout(platform: Platform): Promise<void>;
   selectTab(platform: Platform): Promise<void>;
   tabsState(): Promise<TabsState>;
+  /** Tells main which page is shown: main shows the embedded browser on "account" only and hides it everywhere else. */
+  setPage(page: Page): Promise<void>;
   /** Opens the Shopee offer page and pages through it. Returns at once; progress arrives through onScanState. */
   startScan(): Promise<void>;
   stopScan(): Promise<void>;

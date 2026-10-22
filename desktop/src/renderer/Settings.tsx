@@ -124,8 +124,10 @@ export function Settings({ settings, onSettings, catalog, onCatalog }: Props) {
     setDraft((d) => ({ ...d, pronunciations: d.pronunciations.map((x, j) => (j === i ? { ...x, ...p } : x)) }));
 
   return (
-    <section className="settings" id="settings-panel" aria-label="ตั้งค่า">
-      <h2>ตั้งค่า</h2>
+    <div className="page settings">
+      <h1 className="page-title">ตั้งค่า</h1>
+      <section className="group" aria-label="API key">
+        <h2>API key</h2>
       {!settings.keyStorageAvailable && <p className="notice">เครื่องนี้เข้ารหัส key ด้วย Keychain ไม่ได้ จึงบันทึก key ไม่ได้</p>}
       <label className="field">
         ผู้ให้บริการสร้างวิดีโอ
@@ -160,7 +162,9 @@ export function Settings({ settings, onSettings, catalog, onCatalog }: Props) {
           </p>
         </div>
       )}
-      <h2>สไตล์คลิปเริ่มต้น</h2>
+      </section>
+      <section className="group" aria-label="ค่าเริ่มต้นคลิป">
+      <h2>ค่าเริ่มต้นคลิป</h2>
       <label className="field">
         ฉาก
         <select value={draft.scene} onChange={(e) => patchDraft({ scene: e.target.value as ClipDefaults["scene"] })}>
@@ -269,6 +273,7 @@ export function Settings({ settings, onSettings, catalog, onCatalog }: Props) {
       <p role="status" className="status-line">
         {styleStatus}
       </p>
-    </section>
+      </section>
+    </div>
   );
 }

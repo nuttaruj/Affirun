@@ -1,9 +1,7 @@
 import { BrowserWindow, WebContentsView, session, type Session } from "electron";
+import { planViews, type Page } from "../core/layout";
 import { PLATFORMS, START_URL, partitionFor, type Platform } from "../core/platforms";
 import { logoutPlatform } from "./logout";
-
-export const TAB_BAR_HEIGHT = 48;
-export const PANEL_WIDTH = 440;
 
 const isHttps = (url: string) => /^https:\/\//i.test(url);
 
@@ -20,6 +18,7 @@ export function denyPermissions(ses: Session): void {
 export class EmbeddedBrowser {
   readonly views = new Map<Platform, WebContentsView>();
   active: Platform = "shopee";
+  page: Page = "products";
 
   constructor(private readonly win: BrowserWindow) {
     for (const platform of PLATFORMS) {
@@ -64,9 +63,17 @@ export class EmbeddedBrowser {
     this.layout();
   }
 
+  /** The page the renderer shows; only "account" makes the browser visible. */
+  setPage(page: Page): void {
+    this.page = page;
+    this.layout();
+  }
+
   layout(): void {
     const { width, height } = this.win.getContentBounds();
-    this.view(this.active).setBounds({ x: 0, y: TAB_BAR_HEIGHT, width: Math.max(0, width - PANEL_WIDTH), height: Math.max(0, height - TAB_BAR_HEIGHT) });
+    for (const plan of planViews(this.page, this.active, { width, height })) {
+      if (plan.attached) this.view(plan.platform).setBounds(plan.bounds);
+    }
   }
 
   logout(platform: Platform): Promise<void> {

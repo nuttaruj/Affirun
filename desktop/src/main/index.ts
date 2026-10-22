@@ -3,6 +3,7 @@ import { BrowserWindow, app, ipcMain, safeStorage, session, shell, type IpcMainI
 import { clipCooldowns } from "../core/clip/cooldown";
 import { isSafeVideoId } from "../core/clip/db";
 import { CH, type TabsState } from "../core/ipc";
+import { isPage } from "../core/layout";
 import { isPlatform } from "../core/platforms";
 import { ProductStore } from "../core/store/productStore";
 import { EmbeddedBrowser, denyPermissions } from "./browser";
@@ -48,7 +49,7 @@ async function createWindow(): Promise<void> {
   const tabsState = (): TabsState => ({ active: browser.active, notice });
   const pushTabs = () => wc.send(CH.tabsState, tabsState());
   const clipDb = createFileClipDb({ root: userData, products: () => store.list(), scrub: (t) => keys.scrub(t) });
-  /** Ranked products; a product made into a clip is out of the list for the cooldown, taken from the clip jobs. */
+  /** Ranked products; a product made into a clip stays in the list, flagged with the time from the clip jobs. */
   const rankedProducts = async () => store.snapshot(await clipCooldowns(clipDb).catch(() => undefined));
   const pushProducts = async () => wc.send(CH.productsChanged, await rankedProducts());
   const setNotice = (t: string | null) => {
@@ -69,6 +70,10 @@ async function createWindow(): Promise<void> {
     if (!trusted(e) || !isPlatform(platform)) throw new Error("rejected");
     browser.select(platform);
     pushTabs();
+  });
+  ipcMain.handle(CH.pageSet, (e, page: unknown) => {
+    if (!trusted(e) || !isPage(page)) throw new Error("rejected");
+    browser.setPage(page);
   });
   ipcMain.handle(CH.sessionLogout, async (e, platform: unknown) => {
     if (!trusted(e) || !isPlatform(platform)) throw new Error("rejected");

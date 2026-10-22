@@ -18,6 +18,7 @@ const api: AffirunApi = {
   selectTab: (platform) => ipcRenderer.invoke(CH.tabSelect, platform),
   tabsState: () => ipcRenderer.invoke(CH.tabsState),
   onTabsState: subscribe(CH.tabsState),
+  setPage: (page) => ipcRenderer.invoke(CH.pageSet, page),
   startScan: () => ipcRenderer.invoke(CH.scanStart),
   stopScan: () => ipcRenderer.invoke(CH.scanStop),
   scanState: () => ipcRenderer.invoke(CH.scanState),
