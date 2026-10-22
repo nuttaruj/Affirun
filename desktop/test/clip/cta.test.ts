@@ -21,7 +21,7 @@ const CTA = "สั่งซื้อได้ที่ลิงค์ด้า�
 
 describe("a wrap-up or call to action belongs to the last segment only", () => {
   it("the same short phrase in segments 0 and 2 is rejected, then re-planned", async () => {
-    const bad = plan3([`${FILL} ${WRAP}`, FILL2, `${FILL3} ${WRAP}`]);
+    const bad = plan3([`${FILL} ${WRAP}`, FILL2, `${FILL3.slice(0, 90)} ${WRAP}`]);
     const { r, fake } = await run3({ planAt: (n) => (n === 1 ? bad : planJson(3)) });
     expect(r.state).toBe("done");
     expect(fake.plannerPosts()).toHaveLength(2);
@@ -30,7 +30,7 @@ describe("a wrap-up or call to action belongs to the last segment only", () => {
   });
 
   it("the same phrase again on the re-plan fails the clip before any video POST", async () => {
-    const bad = plan3([`${FILL} ${WRAP}`, FILL2, `${FILL3} ${WRAP}`]);
+    const bad = plan3([`${FILL} ${WRAP}`, FILL2, `${FILL3.slice(0, 90)} ${WRAP}`]);
     const { r, fake } = await run3({ plan: bad });
     expect(r).toMatchObject({ state: "failed", reason: "บทซ้ำกันระหว่างช่วง" });
     expect(fake.interactionPosts()).toHaveLength(0);
@@ -45,20 +45,20 @@ describe("a wrap-up or call to action belongs to the last segment only", () => {
   });
 
   it("a call to action only in the last segment passes", async () => {
-    const { r, fake } = await run3({ plan: plan3([FILL, FILL2, `${FILL3} ${CTA}`]) });
+    const { r, fake } = await run3({ plan: plan3([FILL, FILL2, `${FILL3.slice(0, 70)} ${CTA}`]) });
     expect(r.state).toBe("done");
     expect(fake.plannerPosts()).toHaveLength(1);
   });
 
   it("the product title said in two segments still passes", async () => {
     const title = "กระบอกสแตนเลสสุญญากาศรุ่นพิเศษ";
-    const { r, fake } = await run3({ plan: plan3([`${title} ${FILL}`, `${FILL2} ${title}`, `${title} ${FILL3}`]) }, title);
+    const { r, fake } = await run3({ plan: plan3([`${title} ${FILL}`, `${FILL2} ${title}`, `${title} ${FILL3.slice(0, 70)}`]) }, title);
     expect(r.state).toBe("done");
     expect(fake.plannerPosts()).toHaveLength(1);
   });
 
   it("a 1-segment clip may hold a call to action and a wrap-up", async () => {
-    const line = `${FILL.slice(0, 70)} ${WRAP} ${CTA}`;
+    const line = `${FILL.slice(0, 55)} ${WRAP} ${CTA}`;
     const { deps, fake } = await setup({ plan: { ...planJson(1), segments: [{ narration: line, videoPrompt: `Vertical 9:16 scene. voiceover in Thai "${line}"` }] } });
     expect((await runClip(product(), { seconds: 10, confirm: true }, deps)).state).toBe("done");
     expect(fake.plannerPosts()).toHaveLength(1);

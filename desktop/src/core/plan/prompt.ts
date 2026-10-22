@@ -17,9 +17,15 @@ export interface SegmentedPromptParams {
 
 export const narrationBudget = (seconds: number, maxThaiCharsPerSecond: number) => Math.floor(seconds * maxThaiCharsPerSecond);
 
-/** Narration budget of segment k: segment 0 lasts baseSeconds, every extension extendSeconds. */
-export const segmentBudget = (k: number, p: Pick<SegmentedPromptParams, "baseSeconds" | "extendSeconds" | "maxThaiCharsPerSecond">) =>
-  narrationBudget(k === 0 ? p.baseSeconds : p.extendSeconds, p.maxThaiCharsPerSecond);
+/**
+ * Seconds of silence kept at the end of the last segment. The clip ends on time whether or not the line has, so a last
+ * line that fills its whole segment loses its final word (a 30 s clip, 2026-10-22); earlier segments run on into the next.
+ */
+export const END_PAUSE_SECONDS = 2;
+
+/** Narration budget of segment k: segment 0 lasts baseSeconds, every extension extendSeconds, and the last one keeps END_PAUSE_SECONDS free. */
+export const segmentBudget = (k: number, p: Pick<SegmentedPromptParams, "segments" | "baseSeconds" | "extendSeconds" | "maxThaiCharsPerSecond">) =>
+  narrationBudget((k === 0 ? p.baseSeconds : p.extendSeconds) - (k === p.segments - 1 ? END_PAUSE_SECONDS : 0), p.maxThaiCharsPerSecond);
 
 /** The style's banned words and pronunciation pairs as the prompt and the checks see them: trimmed, blanks dropped. */
 export const bannedOf = (s: ResolvedStyle) => s.banned.map((w) => w.trim()).filter(Boolean);
@@ -60,8 +66,11 @@ export function segmentedSystemPrompt(p: SegmentedPromptParams): string {
     ...(who ? [`The same character appears in every clip, described exactly as: ${who}. Keep this character the same in every clip.`] : []),
     `Tone of the spoken lines: ${tone}.`,
     "Keep the product model, color, shape and logo exactly as in the image.",
-    `Each segment's \`narration\` is natural spoken Thai, at most ${segmentBudget(0, p)} characters for segment 0 and at most ${segmentBudget(1, p)} for the others (about ${p.maxThaiCharsPerSecond} characters per second), and at least ${segmentFloor(0, p)} and ${segmentFloor(1, p)} characters respectively so the line fills its time. Aim for about ${segmentTarget(0, p)} characters for segment 0 and ${segmentTarget(1, p)} for each of the others, and check every segment (the last one too) against its own minimum. For narration only, count characters as code points: every Thai letter, vowel mark and tone mark counts one, and spaces count too. The lines together read as one continuous script.`,
+    p.segments === 1
+      ? `\`narration\` is natural spoken Thai, at most ${segmentBudget(0, p)} characters and at least ${segmentFloor(0, p)} characters (about ${p.maxThaiCharsPerSecond} characters per second); aim for about ${segmentTarget(0, p)}. The line must end about ${END_PAUSE_SECONDS} seconds before the clip ends, so the last word is never cut off. For narration only, count characters as code points: every Thai letter, vowel mark and tone mark counts one, and spaces count too.`
+      : `Each segment's \`narration\` is natural spoken Thai (about ${p.maxThaiCharsPerSecond} characters per second), within these ranges: ${Array.from({ length: p.segments }, (_, k) => `segment ${k}: ${segmentFloor(k, p)}-${segmentBudget(k, p)} characters, aim for about ${segmentTarget(k, p)}`).join("; ")}. The last segment is shorter on purpose: its line must end about ${END_PAUSE_SECONDS} seconds before the clip ends, so the last word is never cut off. Check every segment (the last one too) against its own range. For narration only, count characters as code points: every Thai letter, vowel mark and tone mark counts one, and spaces count too. The lines together read as one continuous script.`,
     "Every `videoPrompt` must say that the quoted Thai line is spoken exactly once, and that no line, in whole or in part, is ever repeated or spoken again. After the line ends, show product shots with ambient sound or music and no more speech.",
+    `The \`videoPrompt\` of the LAST segment must also say that the speech ends about ${END_PAUSE_SECONDS} seconds before the end of the clip, and that the final ${END_PAUSE_SECONDS} seconds are product shots with no speech (the line is still spoken only once).`,
     ...(p.segments > 1
       ? [
           "The clip is one ad: only the LAST segment may hold a wrap-up, verdict or exclamation (such as \"it is really worth it\") or a call to action (buy, order, link, basket). Every earlier segment ends mid-flow, with no closing line and no call to action. Every non-final `videoPrompt` must tell the video model to speak only that segment's line and to add no closing remark or call to action of its own; the last `videoPrompt` may hold the call to action.",

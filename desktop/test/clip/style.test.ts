@@ -9,7 +9,7 @@ import { FILL, FILL2, FILL3, planJson, product, setup } from "./fake";
 
 const style = (over: Partial<ResolvedStyle> = {}): ResolvedStyle => ({ scene: "review_demo", tone: "fun", text: "promo", character: { type: "none" }, banned: [], pronunciations: [], ...over });
 /** `head` is padded with FILL so the line is inside the narration window; pass pad=false to keep it as is. */
-const plan = (head: string, overlay = { title: "ที่ครอบ", callouts: ["เบา", "ทน"] }, pad = true) => ({ ...planJson(1, pad ? head + FILL : head), overlay });
+const plan = (head: string, overlay = { title: "ที่ครอบ", callouts: ["เบา", "ทน"] }, pad = true) => ({ ...planJson(1, pad ? head + FILL.slice(0, Math.max(0, 100 - [...head].length)) : head), overlay });
 const systemOf = (c: { body: unknown }) => (c.body as { systemInstruction: { parts: { text: string }[] } }).systemInstruction.parts[0]!.text;
 const userOf = (c: { body: unknown }) => (c.body as { contents: { parts: { text: string }[] }[] }).contents[0]!.parts[0]!.text;
 
@@ -265,19 +265,19 @@ describe("post-validation: one re-plan, then fail before any video POST", () => 
     const r = await runClip(product(), { seconds: 10, confirm: true, style: style({ banned: ["ดีที่สุด"] }) }, deps);
     expect(r.reason).toBe("มีคำต้องห้ามในบท");
     const fb = userOf(fake.plannerPosts()[1]!);
-    for (const part of ["banned words appeared", "Latin letters", "too short", "84-140"]) expect(fb).toContain(part);
+    for (const part of ["banned words appeared", "Latin letters", "too short", "68-112"]) expect(fb).toContain(part);
   });
 
   it("an over-budget narration is a re-plan reason with the allowed range; fixed on the re-plan it carries on", async () => {
     const tooLong = plan("", undefined, false);
-    tooLong.segments[0]!.narration = "ก".repeat(141);
-    tooLong.segments[0]!.videoPrompt = `voiceover in Thai "${"ก".repeat(141)}"`;
+    tooLong.segments[0]!.narration = "ก".repeat(113);
+    tooLong.segments[0]!.videoPrompt = `voiceover in Thai "${"ก".repeat(113)}"`;
     const bad = await setup({ plan: tooLong });
     const r = await runClip(product(), { seconds: 10, confirm: true, style: style() }, bad.deps);
     expect(r).toMatchObject({ state: "failed", reason: "บทยาวเกินไป" });
     expect(bad.fake.plannerPosts()).toHaveLength(2);
     expect(userOf(bad.fake.plannerPosts()[1]!)).toContain("too long");
-    expect(userOf(bad.fake.plannerPosts()[1]!)).toContain("84-140");
+    expect(userOf(bad.fake.plannerPosts()[1]!)).toContain("68-112");
     expect(bad.fake.interactionPosts()).toHaveLength(0);
     const fixed = await setup({ planAt: (n) => (n === 1 ? tooLong : plan("")) });
     expect((await runClip(product(), { seconds: 10, confirm: true, style: style() }, fixed.deps)).state).toBe("done");
@@ -407,7 +407,22 @@ describe("post-validation: one re-plan, then fail before any video POST", () => 
     p.segments[2]!.videoPrompt = `Continue. voiceover in Thai "${p.segments[2]!.narration}"`;
     const { fake, deps } = await setup({ segments: 3, plan: p });
     await runClip(product(), { seconds: 30, confirm: true, style: style() }, deps);
-    expect(userOf(fake.plannerPosts()[1]!)).toContain(`segment 2: ${[...FILL3 + FILL3].length}/140 characters, write at most 140`);
+    expect(userOf(fake.plannerPosts()[1]!)).toContain(`segment 2: ${[...FILL3 + FILL3].length}/112 characters, write at most 112`);
+  });
+
+  it("the 122-character last line of the 2026-10-22 30 s clip is now too long (112 left after the 2 s end pause): re-planned, then it passes", async () => {
+    const real = "แบตเตอรี่ขนาดใหญ่ถึงเก้าพันมิลลิแอมป์ใช้งานได้ยาวนาน แถมยังมีรับประกันศูนย์ไทยหนึ่งปีเต็ม สนใจกดสั่งซื้อในตะกร้าได้เลยนะคะ";
+    expect([...real]).toHaveLength(122);
+    const p = planOfLengths([100, 75, 72]);
+    p.segments[2]!.narration = real;
+    p.segments[2]!.videoPrompt = `Continue. voiceover in Thai "${real}"`;
+    const { fake, deps } = await setup({ segments: 3, planAt: (n) => (n === 1 ? p : planOfLengths([100, 75, 72])) });
+    expect((await runClip(product(), { seconds: 30, confirm: true, style: style() }, deps)).state).toBe("done");
+    expect(fake.plannerPosts()).toHaveLength(2);
+    expect(userOf(fake.plannerPosts()[1]!)).toContain("segment 2: 122/112 characters, write at most 112");
+    const stuck = await setup({ segments: 3, plan: p });
+    expect(await runClip(product(), { seconds: 30, confirm: true, style: style() }, stuck.deps)).toMatchObject({ state: "failed", reason: "บทยาวเกินไป" });
+    expect(stuck.fake.interactionPosts()).toHaveLength(0);
   });
 
   it("banned entries are trimmed and blank ones ignored (a blank entry never matches everything)", async () => {

@@ -1,7 +1,7 @@
 import { memoryIO } from "./helpers";
 import { SettingsStore } from "../src/main/settings";
 import { describe, expect, it } from "vitest";
-import { NARRATION_FLOOR_RATIO, NARRATION_FLOOR_RATIO_LONG, segmentBudget, segmentFloor, segmentTarget, segmentedSystemPrompt, userText } from "../src/core/plan/prompt";
+import { END_PAUSE_SECONDS, NARRATION_FLOOR_RATIO, NARRATION_FLOOR_RATIO_LONG, segmentBudget, segmentFloor, segmentTarget, segmentedSystemPrompt, userText } from "../src/core/plan/prompt";
 import { OVERLAY_CALLOUT_MAX, OVERLAY_TITLE_MAX, graphemeLen, parseSegmentedPlan, segmentedPlanJsonSchema } from "../src/core/plan/schema";
 import { ANIMAL_KINDS, CLIP_SECONDS, DEFAULT_CLIP_DEFAULTS, GENDERS, AGES, SCENES, TEXT_STYLES, TONES, type Character, type ClipDefaults, type ResolvedStyle } from "../src/core/style/catalog";
 import { characterText, handsText, resolveStyle, styleProblem } from "../src/core/style/resolve";
@@ -125,7 +125,8 @@ describe("segmentedSystemPrompt", () => {
     expect(p).toContain("ever repeated or spoken again");
     expect(p).toContain("ambient sound or music and no more speech");
     expect(p).toContain("not to re-speak any line from the earlier segments");
-    expect(p).toContain("at least 84 and 84 characters");
+    expect(p).toContain("segment 0: 84-140 characters, aim for about 112; segment 1: 68-112 characters, aim for about 90");
+    expect(p).toContain("The `videoPrompt` of the LAST segment must also say that the speech ends about 2 seconds before the end of the clip");
     expect(p).not.toContain("keep speaking");
     expect(segmentedSystemPrompt(params)).toContain("spoken exactly once");
   });
@@ -133,19 +134,36 @@ describe("segmentedSystemPrompt", () => {
   it("budget, floor and aim for 1, 2 and 3 segments: every segment lasts 10 s, so the numbers are per segment (the floor relaxes only at 3+ segments)", () => {
     expect([NARRATION_FLOOR_RATIO, NARRATION_FLOOR_RATIO_LONG]).toEqual([0.6, 0.5]);
     // 1-2 segments keep the 60% floor, 3 or more use 50%
-    for (const [segments, floor, target] of [[1, 84, 112], [2, 84, 112], [3, 70, 105]] as const) {
+    // the last segment keeps END_PAUSE_SECONDS (2 s = 28 characters) free, so it is [floor, target, budget] of its own
+    const expected = {
+      1: [[68, 90, 112]],
+      2: [[84, 112, 140], [68, 90, 112]],
+      3: [[70, 105, 140], [70, 105, 140], [56, 84, 112]],
+    } as const;
+    for (const segments of [1, 2, 3] as const) {
       const p = { ...params, segments };
-      for (let k = 0; k < segments; k++) expect([segmentFloor(k, p), segmentTarget(k, p), segmentBudget(k, p)]).toEqual([floor, target, 140]);
+      expected[segments].forEach((e, k) => expect([segmentFloor(k, p), segmentTarget(k, p), segmentBudget(k, p)]).toEqual(e));
       const text = segmentedSystemPrompt({ ...p, style: style() });
       expect(text).toContain(`exactly ${segments} items`);
-      expect(text).toContain("at most 140 characters for segment 0 and at most 140 for the others");
-      expect(text).toContain(`at least ${floor} and ${floor} characters`);
-      expect(text).toContain(`about ${target} characters for segment 0 and ${target} for each of the others`);
+      if (segments === 1) expect(text).toContain("at most 112 characters and at least 68 characters");
+      else expect(text).toContain(expected[segments].map((e, k) => `segment ${k}: ${e[0]}-${e[2]} characters, aim for about ${e[1]}`).join("; "));
+      expect(text).toContain("must end about 2 seconds before the clip ends");
       expect(text).toContain("spaces count too");
       expect(text).toContain("for the overlay only (not narration) count what a reader sees (graphemes)");
     }
     // the OpenRouter path scales the rate with the clip length
-    expect(segmentFloor(0, { ...params, segments: 1, maxThaiCharsPerSecond: 7 })).toBe(42);
+    expect(segmentFloor(0, { ...params, segments: 1, maxThaiCharsPerSecond: 7 })).toBe(34);
+  });
+
+  it("the last segment's budget is END_PAUSE_SECONDS shorter for 1, 2 and 3 segments; earlier segments keep the full length", () => {
+    expect(END_PAUSE_SECONDS).toBe(2);
+    for (const segments of [1, 2, 3]) {
+      const p = { ...params, segments };
+      for (let k = 0; k < segments; k++) expect(segmentBudget(k, p)).toBe(k === segments - 1 ? 112 : 140);
+    }
+    // a longer extension: the last one loses 2 s of its own length
+    expect(segmentBudget(2, { ...params, segments: 3, baseSeconds: 8, extendSeconds: 7 })).toBe(70);
+    expect(segmentBudget(0, { ...params, segments: 3, baseSeconds: 8, extendSeconds: 7 })).toBe(112);
   });
 
   it("the re-plan feedback goes in the user message, outside the data block", () => {

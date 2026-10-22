@@ -25,7 +25,7 @@ export const product = (over: Partial<Product> = {}): Product => ({
   productUrl: null, affiliateLink: null, isAdult: false, collectedAt: NOW.toISOString(), ...over,
 });
 
-/** Thai filler of 104 characters: inside the 10 s narration window (84..140) with room for a short head. */
+/** Thai filler of 104 characters: inside the 10 s narration window (a single 10 s clip, last segment: 68..112) with room for a short head. */
 export const FILL = "กระบอกน้ำใบนี้ใช้งานง่ายมากเก็บความเย็นได้นานพกพาสะดวกใส่กระเป๋าได้สบายล้างทำความสะอาดง่ายเหมาะกับทุกวัน";
 
 /** Different lines of the same size: a later segment never says what an earlier one said. */

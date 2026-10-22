@@ -1,7 +1,7 @@
 import type { ClipDeps } from "../../src/core/clip/run";
 import { MemClipDb } from "../memdb";
 import type { VideoModelInfo } from "../../src/core/openrouter/video";
-import { MP4, PNG, fakeImages, planJson, type Call } from "../clip/fake";
+import { FILL, MP4, PNG, fakeImages, planJson, type Call } from "../clip/fake";
 import { NOW } from "../clock";
 
 export const OR_KEY = "sk-or-v1-FAKE-test-key-0123456789";
@@ -41,7 +41,7 @@ export function fakeOpenRouter(o: OrFakeOpts = {}) {
     if (!(init?.headers as Record<string, string> | undefined)?.Authorization) return new Response("unauthorized", { status: 401 });
     if (u.pathname === "/api/v1/videos/models") return json({ data: o.catalog ?? CATALOG });
     if (method === "POST" && u.pathname === "/api/v1/chat/completions")
-      return json({ choices: [{ message: { content: JSON.stringify(planJson(1)) } }], usage: { cost: 0.002 } });
+      return json({ choices: [{ message: { content: JSON.stringify(planJson(1, FILL.slice(0, 80))) } }], usage: { cost: 0.002 } });
     if (method === "POST" && u.pathname === "/api/v1/videos") {
       posts++;
       const st = o.postStatus?.(posts);
