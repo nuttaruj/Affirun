@@ -10,6 +10,7 @@ import type { Product } from "../core/research/shopee";
 import type { ProductsSnapshot } from "../core/store/productStore";
 import { SCENES, TEXT_STYLES, TONES } from "../core/style/catalog";
 import { ClipCard, QueueBar } from "./Clips";
+import { ProductCard } from "./ProductCard";
 import { Choices, Settings } from "./Settings";
 import { listenForOverlay } from "./overlayHost";
 import { cleanTweak, labelOf, summaryOf, type Tweak } from "./styleText";
@@ -24,7 +25,6 @@ const EMPTY_CLIPS: ClipsSnapshot = {
   busy: [],
   totalCostUsd: 0,
 };
-const baht = (n: number | null) => (n === null ? "-" : `฿${n.toLocaleString("th-TH")}`);
 
 export function App() {
   const [tabs, setTabs] = useState<TabsState>({ active: "shopee", notice: null });
@@ -239,30 +239,17 @@ export function App() {
         ) : (
           <ol className="rows">
             {snap.rows.map((r) => (
-              <li key={r.product.id}>
-                <input type="checkbox" className="pick" aria-label={`เลือก ${r.product.title}`} checked={selected.includes(r.product.id)} onChange={() => toggle(r.product.id)} />
-                <span className="rank">{r.rank}</span>
-                <div className="info">
-                  <div className="title" title={r.product.title}>
-                    {r.product.title}
-                  </div>
-                  <div className="muted">
-                    {baht(r.product.priceTHB)} · {r.reason}
-                  </div>
-                  <div className="row card-actions">
-                    <button className="btn btn-primary btn-sm" disabled={!settings || !orReady || isBusy(r.product.id)} onClick={() => openDialog(r.product)}>
-                      สร้างคลิป
-                    </button>
-                    {selected.includes(r.product.id) && (
-                      <button className="btn btn-sm" onClick={() => openTweak(r.product)}>
-                        ปรับสไตล์
-                      </button>
-                    )}
-                    {tweaks[r.product.id] && <span className="badge">ปรับเอง</span>}
-                  </div>
-                </div>
-                <span className="score">{r.score.toFixed(1)}</span>
-              </li>
+              <ProductCard key={r.product.id} product={r.product} reason={r.reason} clipped={r.clippedAt !== null} picked={selected.includes(r.product.id)} onPick={() => toggle(r.product.id)}>
+                <button className="btn btn-primary btn-sm" disabled={!settings || !orReady || isBusy(r.product.id)} onClick={() => openDialog(r.product)}>
+                  สร้างคลิป
+                </button>
+                {selected.includes(r.product.id) && (
+                  <button className="btn btn-sm" onClick={() => openTweak(r.product)}>
+                    ปรับสไตล์
+                  </button>
+                )}
+                {tweaks[r.product.id] && <span className="badge">ปรับเอง</span>}
+              </ProductCard>
             ))}
           </ol>
         )}

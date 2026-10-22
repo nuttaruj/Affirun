@@ -2,14 +2,14 @@ import { resolve } from "node:path";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "electron-vite";
 
-// The built renderer loads only its own files. The dev server needs inline scripts and a websocket, so the policy is build-only.
+// The built renderer loads only its own files, plus product pictures from *.susercontent.com (img-src only). The dev server needs inline scripts and a websocket, so the policy is build-only.
 const csp = {
   name: "affirun-csp",
   apply: "build" as const,
   transformIndexHtml: () => [
     {
       tag: "meta",
-      attrs: { "http-equiv": "Content-Security-Policy", content: "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src blob:" },
+      attrs: { "http-equiv": "Content-Security-Policy", content: "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: https://*.susercontent.com; media-src blob:" },
       injectTo: "head-prepend" as const,
     },
   ],

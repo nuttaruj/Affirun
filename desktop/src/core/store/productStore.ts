@@ -19,6 +19,8 @@ export interface ProductRow {
   rank: number;
   score: number;
   reason: string;
+  /** When the product was last turned into a clip, or null. */
+  clippedAt: string | null;
   product: Product;
 }
 
@@ -103,7 +105,7 @@ export class ProductStore {
       const inRound = all.filter((p) => p.lastSeenAt >= this.roundStart);
       const lastAt = inRound.reduce<string | null>((m, p) => (m === null || p.lastSeenAt > m ? p.lastSeenAt : m), null);
       const ranked: Ranked[] = select(all, { perShop: Infinity });
-      const rows = ranked.map((r, i) => ({ rank: i + 1, score: r.score, reason: r.reason, product: stripStored(r.product as StoredProduct) }));
+      const rows = ranked.map((r, i) => ({ rank: i + 1, score: r.score, reason: r.reason, clippedAt: (r.product as StoredProduct).clippedAt ?? null, product: stripStored(r.product as StoredProduct) }));
       return { rows, roundCount: inRound.length, total: all.length, lastAt };
     });
   }
