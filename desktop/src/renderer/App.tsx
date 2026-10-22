@@ -3,7 +3,7 @@ import { PLATFORMS, TAB_LABEL, type Platform } from "../core/platforms";
 import { estimate } from "../core/clip/cost";
 import { CLIP_LENGTHS, confirmText, fmtUsd } from "../core/clip/format";
 import type { QueueItem } from "../core/clip/queue";
-import type { ClipsSnapshot, SettingsView, TabsState } from "../core/ipc";
+import type { ClipsSnapshot, ScanState, SettingsView, TabsState } from "../core/ipc";
 import { estimateOpenRouter } from "../core/openrouter/estimate";
 import { selectableDurations, type VideoModelInfo } from "../core/openrouter/video";
 import type { Product } from "../core/research/shopee";
@@ -29,6 +29,7 @@ const baht = (n: number | null) => (n === null ? "-" : `฿${n.toLocaleString("t
 export function App() {
   const [tabs, setTabs] = useState<TabsState>({ active: "shopee", notice: null });
   const [snap, setSnap] = useState<ProductsSnapshot>(EMPTY);
+  const [scan, setScan] = useState<ScanState>({ running: false, page: 0, newCount: 0, target: 100, reason: null });
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [clips, setClips] = useState<ClipsSnapshot>(EMPTY_CLIPS);
   const [catalog, setCatalog] = useState<VideoModelInfo[]>([]);
@@ -48,6 +49,8 @@ export function App() {
     void api.listProducts().then(setSnap);
     void api.getSettings().then(setSettings);
     void api.clipsState().then(setClips);
+    void api.scanState().then(setScan);
+    const offScan = api.onScanState(setScan);
     const offTabs = api.onTabsState(setTabs);
     const offProducts = api.onProductsChanged(setSnap);
     const offClips = api.onClipsChanged(setClips);
@@ -56,6 +59,7 @@ export function App() {
     void api.clipsMount();
     return () => {
       offTabs();
+      offScan();
       offProducts();
       offClips();
       offOverlay();
@@ -184,6 +188,23 @@ export function App() {
           </button>
         </header>
         {tabs.notice && <p className="notice">{tabs.notice}</p>}
+        <div className="row">
+          {scan.running ? (
+            <button className="btn btn-sm" onClick={() => void window.affirun.stopScan()}>
+              หยุดสแกน
+            </button>
+          ) : (
+            <button className="btn btn-primary btn-sm" onClick={() => void window.affirun.startScan()}>
+              สแกน
+            </button>
+          )}
+          {(scan.running || scan.page > 0) && (
+            <span className="muted">
+              หน้า {scan.page}, ใหม่ {scan.newCount}/{scan.target}
+            </span>
+          )}
+        </div>
+        {!scan.running && scan.reason && <p className="notice">สแกนหยุด: {scan.reason}</p>}
 
         {!settingsOpen && settings && !keySet && (
           <div className="banner">

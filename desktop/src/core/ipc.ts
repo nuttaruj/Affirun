@@ -14,6 +14,9 @@ export const CH = {
   sessionLogout: "session:logout",
   tabSelect: "tab:select",
   tabsState: "tabs:state",
+  scanStart: "scan:start",
+  scanStop: "scan:stop",
+  scanState: "scan:state",
   settingsGet: "settings:get",
   settingsProvider: "settings:provider",
   settingsModel: "settings:model",
@@ -43,6 +46,15 @@ export interface TabsState {
   active: Platform;
   /** Last captured-response problem or session event, as plain text. Never a body or a cookie. */
   notice: string | null;
+}
+
+/** Progress of the automatic page-through ("สแกน"). `reason` is plain text, set when a round ends. */
+export interface ScanState {
+  running: boolean;
+  page: number;
+  newCount: number;
+  target: number;
+  reason: string | null;
 }
 
 export type KeyKind = "gemini" | "openrouter";
@@ -97,6 +109,11 @@ export interface AffirunApi {
   logout(platform: Platform): Promise<void>;
   selectTab(platform: Platform): Promise<void>;
   tabsState(): Promise<TabsState>;
+  /** Opens the Shopee offer page and pages through it. Returns at once; progress arrives through onScanState. */
+  startScan(): Promise<void>;
+  stopScan(): Promise<void>;
+  scanState(): Promise<ScanState>;
+  onScanState(cb: (s: ScanState) => void): () => void;
   onTabsState(cb: (s: TabsState) => void): () => void;
 
   getSettings(): Promise<SettingsView>;

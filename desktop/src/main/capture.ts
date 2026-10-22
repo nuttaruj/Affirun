@@ -14,6 +14,8 @@ export interface CaptureDeps {
   debugger: DebuggerLike;
   /** Receives only normalized products, never the body. */
   onProducts(products: Product[], skipped: number): Promise<void> | void;
+  /** After every parsed list response, once its products are stored; also for an empty list. Receives no body. */
+  onList?(products: Product[], rawCount: number): void;
   /** A short generic message for the panel. Never contains response content. */
   onNotice?(text: string): void;
   now?: () => Date;
@@ -112,8 +114,8 @@ export class ListCapture {
       const items = parseListResponse(url, text);
       if (!items) return;
       const { products, skipped } = normalize(items, this.d.now?.() ?? new Date());
-      if (products.length === 0) return;
-      await this.d.onProducts(products, skipped);
+      if (products.length > 0) await this.d.onProducts(products, skipped);
+      this.d.onList?.(products, items.length);
     } catch {
       this.notify("อ่านรายการสินค้าจากหน้านี้ไม่สำเร็จ");
     }

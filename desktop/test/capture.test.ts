@@ -48,6 +48,22 @@ describe("ListCapture", () => {
     expect(got[0]).toHaveLength(10);
   });
 
+  it("onList carries the response's raw item count, also when no item is usable and when the list is empty", async () => {
+    const dbg = new FakeDebugger();
+    const lists: Array<[number, number]> = [];
+    const cap = new ListCapture({ debugger: dbg, onProducts: () => undefined, onList: (p, raw) => void lists.push([p.length, raw]), now: () => NOW });
+    await cap.start();
+    dbg.respond("a", LIST_URL, ok);
+    dbg.respond("b", LIST_URL, JSON.stringify({ code: 0, data: { list: [{}, {}, {}] } }));
+    dbg.respond("c", LIST_URL, JSON.stringify({ code: 0, data: { list: [] } }));
+    await flush();
+    expect(lists).toEqual([
+      [10, 11], // the fixture holds one item that normalize drops
+      [0, 3],
+      [0, 0],
+    ]);
+  });
+
   it("ignores other URLs, non-200 statuses and child-target events without reading a body", async () => {
     const { dbg, got } = await setup();
     dbg.respond("a", "https://affiliate.shopee.co.th/api/v3/offer/product/detail", ok);

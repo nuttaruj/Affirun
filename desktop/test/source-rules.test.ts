@@ -89,8 +89,17 @@ describe("source rules", () => {
   });
 
   it("never modifies the page or fakes the user agent", () => {
-    const bad = sources.filter((s) => s.path !== "main/csp.ts" && PAGE_TAMPERING.test(s.text)).map((s) => s.path);
+    // scanDriver.ts may run executeJavaScript (to press the page's own next button); csp.ts may use webRequest.
+    const allowJs = (s: { path: string; text: string }) => (s.path === "main/scanDriver.ts" ? s.text.replace(/\bexecuteJavaScript\b/g, "") : s.text);
+    const bad = sources.filter((s) => s.path !== "main/csp.ts" && PAGE_TAMPERING.test(allowJs(s))).map((s) => s.path);
     expect(bad).toEqual([]);
+  });
+
+  it("executeJavaScript is used by the scan driver only, which sends no request", () => {
+    const users = sources.filter((s) => /\bexecuteJavaScript\b/.test(s.text)).map((s) => s.path);
+    expect(users).toEqual(["main/scanDriver.ts"]);
+    expect(sourceOf("main/scanDriver.ts")).not.toMatch(NETWORK_CALL);
+    expect(sourceOf("main/scan.ts")).not.toMatch(NETWORK_CALL);
   });
 
   it("csp.ts only sets response headers on the default session", () => {
@@ -142,7 +151,7 @@ describe("source rules", () => {
     const channels = [...sourceOf("core/ipc.ts").matchAll(/^\s+(\w+): "[a-zA-Z]+:[a-zA-Z]+",?$/gm)].map((m) => m[1]!);
     expect(channels.length).toBeGreaterThan(20);
     // main pushes these; the renderer never calls them
-    const pushed = ["productsChanged", "tabsState", "clipsChanged", "overlayRequest"];
+    const pushed = ["productsChanged", "tabsState", "clipsChanged", "overlayRequest", "scanState"];
     for (const name of channels.filter((c) => !pushed.includes(c))) expect(index, name).toContain(`CH.${name}`);
   });
 

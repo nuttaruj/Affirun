@@ -13,6 +13,8 @@ import { createImageSource } from "../core/images";
 import { applyDevCsp } from "./csp";
 import { nodeFileIO } from "./fileStore";
 import { KeyStore } from "./keys";
+import { Scanner } from "./scan";
+import { createPageDriver } from "./scanDriver";
 import { OverlayBridge } from "./overlayBridge";
 import { fileQueueArea } from "./queue";
 import { SettingsStore } from "./settings";
@@ -97,6 +99,7 @@ async function createWindow(): Promise<void> {
     },
   });
   main.on("closed", () => {
+    scanner.stop();
     bridge.failAll();
     clips.dispose();
   });
@@ -126,15 +129,36 @@ async function createWindow(): Promise<void> {
   handle(CH.clipsRemove, (productId) => clips.removeClip(productId));
   handle(CH.clipsRead, (videoId) => clips.readClip(videoId));
   handle(CH.clipsReveal, (productId) => clips.revealClip(productId));
+  handle(CH.scanState, () => scanner.snapshot());
+  handle(CH.scanStart, async () => {
+    browser.select("shopee");
+    pushTabs();
+    try {
+      await capture.start();
+    } catch {
+      setNotice("เชื่อมการอ่านข้อมูลหน้า Shopee ไม่สำเร็จ");
+      return;
+    }
+    void scanner.start();
+  });
+  handle(CH.scanStop, () => scanner.stop());
   handle(CH.overlayResult, (outcome) => bridge.receive(outcome));
 
   const shopee = browser.view("shopee").webContents;
+  const scanner = new Scanner({
+    driver: createPageDriver(shopee),
+    knownIds: async () => new Set((await store.list()).map((p) => p.id)),
+    onState: (s) => {
+      if (!wc.isDestroyed()) wc.send(CH.scanState, s);
+    },
+  });
   const capture = new ListCapture({
     debugger: shopee.debugger,
     onProducts: async (products) => {
       await store.upsert(products);
       await pushProducts();
     },
+    onList: (products, rawCount) => scanner.onList(products, rawCount),
     onNotice: (t) => setNotice(t),
   });
   // A detach (renderer crash, DevTools) leaves capture off; every finished load re-attaches if needed, so a reload brings it back.
