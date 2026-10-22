@@ -43,10 +43,23 @@ export async function listVideoModels(client: OpenRouterClient): Promise<VideoMo
 export const canGenerateAudio = (info: VideoModelInfo): boolean =>
   info.generate_audio === true || info.generate_audio === "true" || info.generate_audio === 1;
 
-/** 720p when offered (or when the catalog lists none), else the first listed. */
-export const pickResolution = (info: VideoModelInfo): string => {
+/** Vertical lines of a catalog resolution ("720p" 720, "2K" 1440, "4K" 2160); NaN when unreadable. */
+const linesOf = (r: string): number => {
+  const k = /^(\d)k$/i.exec(r.trim());
+  if (k) return Number(k[1]) === 2 ? 1440 : Number(k[1]) * 540;
+  const p = /^(\d+)p$/i.exec(r.trim());
+  return p ? Number(p[1]) : NaN;
+};
+
+/**
+ * 720p when offered (or when the catalog lists none), else the lowest listed resolution of at least 720 lines, else null.
+ * The owner's floor (2026-10-22): anything under 720p is too soft to post, so paying for it is wasted.
+ */
+export const pickResolution = (info: VideoModelInfo): string | null => {
   const r = info.supported_resolutions;
-  return !r || r.length === 0 || r.includes(PREFERRED_RESOLUTION) ? PREFERRED_RESOLUTION : r[0]!;
+  if (!r || r.length === 0 || r.includes(PREFERRED_RESOLUTION)) return PREFERRED_RESOLUTION;
+  const ok = r.filter((x) => linesOf(x) >= 720).sort((a, b) => linesOf(a) - linesOf(b));
+  return ok[0] ?? null;
 };
 
 /** Why a model/length cannot be used, or null when it can. Checked before any paid request. */
@@ -56,19 +69,27 @@ export function unsupportedReason(info: VideoModelInfo | undefined, model: strin
   if (!info.supported_durations || info.supported_durations.length === 0) return `${info.id} lists no supported durations`;
   if (duration > MAX_CLIP_SECONDS) return `${info.id}: ${duration}s is over the ${MAX_CLIP_SECONDS}s maximum`;
   if (!info.supported_durations.includes(duration)) return `${info.id} does not support duration ${duration}s (supported: ${info.supported_durations.join(", ")})`;
-  if (estimateCost(info, duration, pickResolution(info)) === null) return `${info.id} has no audio price for ${duration}s, cost unknown`;
+  const res = pickResolution(info);
+  if (res === null) return `${info.id} offers nothing at 720p or above (${(info.supported_resolutions ?? []).join(", ")})`;
+  if (estimateCost(info, duration, res) === null) return `${info.id} has no audio price for ${duration}s, cost unknown`;
   return null;
 }
 
 /**
- * USD estimate for a clip WITH audio from pricing_skus; null when no `duration_seconds_with_audio` rate exists
- * (unknown price → not selectable). `cents_per_*` keys are cents; others are USD.
+ * USD estimate for a clip WITH audio from pricing_skus; null when the audio price is unknown (→ not selectable).
+ * A `duration_seconds_with_audio` rate wins. A model that generates audio and lists one plain `duration_seconds` rate,
+ * with no with/without-audio split, has audio in that price (alibaba/wan-3.0, 2026-10-22); a split with only the
+ * without-audio side stays unknown. `cents_per_*` keys are cents; others are USD.
  */
-export function estimateCost(info: VideoModelInfo, duration: number, resolution: string): number | null {
+export function estimateCost(info: VideoModelInfo, duration: number, resolution: string | null): number | null {
+  if (resolution === null) return null;
   const skus = info.pricing_skus ?? {};
   // A blank string would coerce to 0 and underestimate; treat it as absent.
   const val = (k: string) => (k in skus && String(skus[k]).trim() !== "" ? Number(skus[k]) : NaN);
-  const rate = [`duration_seconds_with_audio_${resolution}`, "duration_seconds_with_audio"].map(val).find(Number.isFinite);
+  const split = Object.keys(skus).some((k) => /with(out)?_audio/.test(k));
+  const keys = [`duration_seconds_with_audio_${resolution}`, "duration_seconds_with_audio"];
+  if (!split && canGenerateAudio(info)) keys.push(`duration_seconds_${resolution}`, "duration_seconds");
+  const rate = keys.map(val).find(Number.isFinite);
   if (rate === undefined) return null;
   const imageKey = Object.keys(skus).find((k) => /image_input/.test(k));
   const image = imageKey && Number.isFinite(val(imageKey)) ? val(imageKey) / (imageKey.startsWith("cents_") ? 100 : 1) : 0;
@@ -103,7 +124,7 @@ export async function submitVideo(client: OpenRouterClient, p: SubmitParams, cat
     model: p.model,
     prompt: p.prompt,
     duration: p.duration,
-    resolution: pickResolution(info!),
+    resolution: pickResolution(info!)!,
     aspect_ratio: ASPECT,
     generate_audio: true,
     frame_images: [{ type: "image_url", image_url: { url: p.imageDataUri }, frame_type: "first_frame" }],

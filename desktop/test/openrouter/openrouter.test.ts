@@ -4,7 +4,7 @@ import { ClipRefusedError, KEY_REJECTED_REASON, resumeJobs, runClip } from "../.
 import { getJob, getVideo, putJob, upsertProducts } from "../memdb";
 import { createOpenRouterClient } from "../../src/core/openrouter/http";
 import { estimateOpenRouter } from "../../src/core/openrouter/estimate";
-import { estimateCost, listVideoModels, selectableDurations, selectableModels } from "../../src/core/openrouter/video";
+import { estimateCost, listVideoModels, pickResolution, selectableDurations, selectableModels } from "../../src/core/openrouter/video";
 import { MP4, product } from "../clip/fake";
 import { CATALOG, OR_KEY, setupOr } from "./fake";
 
@@ -38,6 +38,25 @@ describe("catalog helpers", () => {
     expect(estimateCost(CATALOG[0]!, 8, "720p")).toBeCloseTo(0.8, 6);
     expect(estimateCost(CATALOG[2]!, 5, "720p")).toBeNull();
     expect(estimateCost(CATALOG[3]!, 6, "720p")).toBeCloseTo(1.2, 6);
+  });
+
+  it("a model that always has audio and lists one plain per-second price is priced from it (wan-3.0 shape)", () => {
+    const wan = { id: "alibaba/wan-3.0", generate_audio: true, supported_durations: [10, 30], supported_resolutions: ["480p", "720p", "1080p"], pricing_skus: { duration_seconds_480p: "0.05", duration_seconds_720p: "0.1", duration_seconds_1080p: "0.2" } };
+    expect(estimateCost(wan, 30, "720p")).toBeCloseTo(3, 6);
+    expect(selectableDurations(wan)).toEqual([10, 30]);
+    // Without the audio flag the same plain price says nothing about audio.
+    expect(selectableModels([{ ...wan, generate_audio: false }])).toEqual([]);
+    // A with/without split that lacks the with-audio side stays unknown, even next to a plain rate.
+    expect(estimateCost({ ...wan, pricing_skus: { duration_seconds_720p: 0.1, duration_seconds_without_audio_720p: 0.05 } }, 10, "720p")).toBeNull();
+  });
+
+  it("never picks under 720p: the lowest of 720p and up, else not selectable", () => {
+    const m = (res: string[]) => ({ id: "m/r", generate_audio: true, supported_durations: [10], supported_resolutions: res, pricing_skus: { duration_seconds_with_audio: 0.1 } });
+    expect(pickResolution(m(["480p", "720p"]))).toBe("720p");
+    expect(pickResolution(m(["480p", "1080p", "768p"]))).toBe("768p");
+    expect(pickResolution(m(["2K"]))).toBe("2K");
+    expect(pickResolution(m(["480p"]))).toBeNull();
+    expect(selectableModels([m(["480p"])])).toEqual([]);
   });
 
   it("estimateOpenRouter: supported length allowed, unsupported or unknown not", () => {
