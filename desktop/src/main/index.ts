@@ -1,19 +1,35 @@
 import { join } from "node:path";
-import { BrowserWindow, app, ipcMain, session, type IpcMainInvokeEvent } from "electron";
+import { BrowserWindow, app, ipcMain, safeStorage, session, shell, type IpcMainInvokeEvent } from "electron";
+import { clipCooldowns } from "../core/clip/cooldown";
+import { isSafeVideoId } from "../core/clip/db";
 import { CH, type TabsState } from "../core/ipc";
 import { isPlatform } from "../core/platforms";
 import { ProductStore } from "../core/store/productStore";
 import { EmbeddedBrowser, denyPermissions } from "./browser";
 import { ListCapture } from "./capture";
+import { createFileClipDb } from "./clips";
+import { createClipService } from "./clipService";
+import { createImageSource } from "../core/images";
 import { applyDevCsp } from "./csp";
 import { nodeFileIO } from "./fileStore";
+import { KeyStore } from "./keys";
+import { OverlayBridge } from "./overlayBridge";
+import { fileQueueArea } from "./queue";
+import { SettingsStore } from "./settings";
 
 let win: BrowserWindow | null = null;
 
 async function createWindow(): Promise<void> {
   denyPermissions(session.defaultSession);
   if (process.env["ELECTRON_RENDERER_URL"]) applyDevCsp(session.defaultSession);
-  const store = new ProductStore(nodeFileIO(join(app.getPath("userData"), "products.json")));
+  const userData = app.getPath("userData");
+  const store = new ProductStore(nodeFileIO(join(userData, "products.json")));
+  // API keys live in main only: encrypted with the macOS Keychain (safeStorage), never in a plain file, never sent to the renderer.
+  const keys = new KeyStore(nodeFileIO(join(userData, "keys.json")), {
+    isAvailable: () => safeStorage.isEncryptionAvailable(),
+    encrypt: (plain) => safeStorage.encryptString(plain),
+    decrypt: (cipher) => safeStorage.decryptString(Buffer.from(cipher)),
+  });
   win = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -29,7 +45,10 @@ async function createWindow(): Promise<void> {
   let notice: string | null = null;
   const tabsState = (): TabsState => ({ active: browser.active, notice });
   const pushTabs = () => wc.send(CH.tabsState, tabsState());
-  const pushProducts = async () => wc.send(CH.productsChanged, await store.snapshot());
+  const clipDb = createFileClipDb({ root: userData, products: () => store.list(), scrub: (t) => keys.scrub(t) });
+  /** Ranked products; a product made into a clip is out of the list for the cooldown, taken from the clip jobs. */
+  const rankedProducts = async () => store.snapshot(await clipCooldowns(clipDb).catch(() => undefined));
+  const pushProducts = async () => wc.send(CH.productsChanged, await rankedProducts());
   const setNotice = (t: string | null) => {
     notice = t;
     pushTabs();
@@ -38,7 +57,7 @@ async function createWindow(): Promise<void> {
   const trusted = (e: IpcMainInvokeEvent) => e.sender === wc;
   ipcMain.handle(CH.productsList, (e) => {
     if (!trusted(e)) throw new Error("untrusted sender");
-    return store.snapshot();
+    return rankedProducts();
   });
   ipcMain.handle(CH.tabsState, (e) => {
     if (!trusted(e)) throw new Error("untrusted sender");
@@ -54,6 +73,60 @@ async function createWindow(): Promise<void> {
     await browser.logout(platform);
     setNotice(`ออกจากระบบ ${platform} แล้ว`);
   });
+
+  // Clips: the engine and every paid request run here; WebCodecs (the text on the clip) runs in the renderer, over IPC.
+  const bridge = new OverlayBridge((job) => {
+    if (wc.isDestroyed() || wc.isLoading()) return false;
+    wc.send(CH.overlayRequest, job);
+    return true;
+  });
+  const clips = createClipService({
+    keys,
+    settings: new SettingsStore(nodeFileIO(join(userData, "settings.json"))),
+    products: () => store.list(),
+    db: clipDb,
+    queueArea: fileQueueArea(nodeFileIO(join(userData, "queue.json"))),
+    renderOverlay: bridge.render,
+    images: createImageSource(),
+    onChange: (s) => {
+      if (!wc.isDestroyed()) wc.send(CH.clipsChanged, s);
+    },
+    onClipped: () => void pushProducts().catch(() => undefined),
+    reveal: (videoId) => {
+      if (isSafeVideoId(videoId)) shell.showItemInFolder(join(userData, "clips", `${videoId}.mp4`));
+    },
+  });
+  main.on("closed", () => {
+    bridge.failAll();
+    clips.dispose();
+  });
+  // One handler per channel; each checks the sender, and the service checks every argument.
+  const handle = (channel: string, fn: (...args: unknown[]) => unknown) =>
+    ipcMain.handle(channel, (e, ...args) => {
+      if (!trusted(e)) throw new Error("untrusted sender");
+      return fn(...args);
+    });
+  handle(CH.settingsGet, () => clips.settingsView());
+  handle(CH.settingsProvider, (p) => clips.setProvider(p));
+  handle(CH.settingsModel, (id) => clips.setOpenRouterModel(id));
+  handle(CH.settingsDefaults, (d) => clips.setClipDefaults(d));
+  handle(CH.keySet, (kind, value) => clips.setKey(kind, value));
+  handle(CH.keyClear, (kind) => clips.clearKey(kind));
+  handle(CH.keyTest, () => clips.testGeminiKey());
+  handle(CH.modelsLoad, () => clips.loadModels());
+  handle(CH.clipsMount, () => clips.mount());
+  handle(CH.clipsState, () => clips.snapshot());
+  handle(CH.clipsConfirm, (req) => clips.confirm(req));
+  handle(CH.clipsStartQueue, (items) => clips.startQueue(items));
+  handle(CH.clipsResumeQueue, () => clips.resumeQueue());
+  handle(CH.clipsStopQueue, () => clips.stopQueue());
+  handle(CH.clipsClearQueue, () => clips.clearQueue());
+  handle(CH.clipsDismissSummary, () => clips.dismissQueueSummary());
+  handle(CH.clipsResume, () => clips.resumeClips());
+  handle(CH.clipsRemove, (productId) => clips.removeClip(productId));
+  handle(CH.clipsRead, (videoId) => clips.readClip(videoId));
+  handle(CH.clipsReveal, (productId) => clips.revealClip(productId));
+  handle(CH.overlayResult, (outcome) => bridge.receive(outcome));
 
   const shopee = browser.view("shopee").webContents;
   const capture = new ListCapture({

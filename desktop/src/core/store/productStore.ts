@@ -84,10 +84,22 @@ export class ProductStore {
     });
   }
 
-  snapshot(): Promise<ProductsSnapshot> {
+  /** Every stored product without the bookkeeping fields (the clip engine's view). */
+  list(): Promise<Product[]> {
     return this.serial(async () => {
       await this.load();
-      const all = [...this.items.values()];
+      return [...this.items.values()].map(stripStored);
+    });
+  }
+
+  /**
+   * `cooldowns` (product id -> when it was last made into a clip) replaces the stored `clippedAt`: the clip jobs are the source of truth,
+   * so deleting a clip frees its product again. Without it the stored value is used.
+   */
+  snapshot(cooldowns?: ReadonlyMap<string, string>): Promise<ProductsSnapshot> {
+    return this.serial(async () => {
+      await this.load();
+      const all = [...this.items.values()].map((p) => (cooldowns ? { ...p, clippedAt: cooldowns.get(p.id) ?? null } : p));
       const inRound = all.filter((p) => p.lastSeenAt >= this.roundStart);
       const lastAt = inRound.reduce<string | null>((m, p) => (m === null || p.lastSeenAt > m ? p.lastSeenAt : m), null);
       const ranked: Ranked[] = select(all, { perShop: Infinity });

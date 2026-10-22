@@ -22,6 +22,26 @@ describe("ProductStore", () => {
     expect(first.lastSeenAt).toBe(T1.toISOString());
   });
 
+  it("list returns the plain products for the clip engine", async () => {
+    const store = new ProductStore(memoryIO(), T0);
+    await store.upsert(products, T0);
+    const list = await store.list();
+    expect(list).toHaveLength(10);
+    expect(list.map((p) => p.id).sort()).toEqual(products.map((p) => p.id).sort());
+    expect(Object.keys(list[0]!)).not.toContain("clippedAt");
+  });
+
+  it("a product with a clip cooldown drops out of the ranking, and comes back when the cooldown is gone", async () => {
+    const store = new ProductStore(memoryIO(), T0);
+    await store.upsert(products, T0);
+    const all = await store.snapshot();
+    const top = all.rows[0]!.product.id;
+    const hidden = await store.snapshot(new Map([[top, new Date().toISOString()]]));
+    expect(hidden.rows.map((r) => r.product.id)).not.toContain(top);
+    expect(hidden.rows).toHaveLength(all.rows.length - 1);
+    expect((await store.snapshot(new Map())).rows).toHaveLength(all.rows.length);
+  });
+
   it("ranks by the ported score and drops products that cannot be scored", async () => {
     const store = new ProductStore(memoryIO(), T0);
     await store.upsert(products, T0);

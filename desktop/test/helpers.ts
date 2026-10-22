@@ -1,5 +1,6 @@
 import type { DebuggerLike } from "../src/main/capture";
 import type { FileIO } from "../src/core/store/productStore";
+import type { SecretCodec } from "../src/main/keys";
 
 /** Lets every queued promise step (the fakes resolve immediately) run to the end. */
 export const flush = () => new Promise<void>((r) => setTimeout(r, 0));
@@ -77,3 +78,15 @@ export function memoryIO(initial: string | null = null): FileIO & { text: string
   };
   return io;
 }
+
+/** Reversible and obviously not plain text, like safeStorage output is not. */
+export const fakeCodec = (available = true): SecretCodec & { calls: string[] } => {
+  const calls: string[] = [];
+  return {
+    calls,
+    isAvailable: () => available,
+    encrypt: (plain) => (calls.push("encrypt"), Uint8Array.from(Buffer.from(plain, "utf8"), (b) => b ^ 0x5a)),
+    decrypt: (c) => (calls.push("decrypt"), Buffer.from(Uint8Array.from(c, (b) => b ^ 0x5a)).toString("utf8")),
+  };
+};
+

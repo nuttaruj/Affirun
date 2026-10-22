@@ -12,3 +12,6 @@ mac:
   # Unsigned for now: a local build carries no quarantine flag, so it opens without the Gatekeeper prompt.
   identity: null
   icon: build/icon.png
+extraResources:
+  - from: THIRD_PARTY_NOTICES.txt
+    to: THIRD_PARTY_NOTICES.txt
