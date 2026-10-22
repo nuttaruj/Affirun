@@ -240,7 +240,12 @@ export function App() {
           <ol className="rows">
             {snap.rows.map((r) => (
               <ProductCard key={r.product.id} product={r.product} reason={r.reason} clipped={r.clippedAt !== null} picked={selected.includes(r.product.id)} onPick={() => toggle(r.product.id)}>
-                <button className="btn btn-primary btn-sm" disabled={!settings || !orReady || isBusy(r.product.id)} onClick={() => openDialog(r.product)}>
+                <button
+                  className="btn btn-primary btn-sm"
+                  disabled={!settings || !keySet || !orReady || isBusy(r.product.id)}
+                  title={settings && !keySet ? "ใส่ API key ในตั้งค่าก่อน" : undefined}
+                  onClick={() => openDialog(r.product)}
+                >
                   สร้างคลิป
                 </button>
                 {selected.includes(r.product.id) && (
