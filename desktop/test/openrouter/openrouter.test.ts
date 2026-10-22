@@ -40,18 +40,11 @@ describe("catalog helpers", () => {
     expect(estimateCost(CATALOG[3]!, 6, "720p")).toBeCloseTo(1.2, 6);
   });
 
-  it("a model that always has audio and lists one plain per-second price is priced from it (wan-3.0 shape)", () => {
+  it("a plain per-second price is never taken as the audio price (Wan 3.0 and Kling shapes)", () => {
     const wan = { id: "alibaba/wan-3.0", generate_audio: true, supported_durations: [10, 30], supported_resolutions: ["480p", "720p", "1080p"], pricing_skus: { duration_seconds_480p: "0.05", duration_seconds_720p: "0.1", duration_seconds_1080p: "0.2" } };
-    expect(estimateCost(wan, 30, "720p")).toBeCloseTo(3, 6);
-    expect(selectableDurations(wan)).toEqual([10, 30]);
-    // Without the audio flag the same plain price says nothing about audio.
-    expect(selectableModels([{ ...wan, generate_audio: false }])).toEqual([]);
-    // Off the allowlist a plain price is a no-audio rate (Kling: plain 0.112 vs with_audio 0.168): unknown, not selectable.
+    expect(estimateCost(wan, 30, "720p")).toBeNull();
+    expect(selectableModels([wan])).toEqual([]);
     expect(estimateCost({ ...wan, id: "kwaivgi/kling-video-o1", pricing_skus: { duration_seconds: 0.112 } }, 10, "720p")).toBeNull();
-    // Any audio-named key means the plain rate is not the audio price, whatever it is called.
-    expect(estimateCost({ ...wan, pricing_skus: { duration_seconds_720p: 0.1, duration_seconds_no_audio_720p: 0.05 } }, 10, "720p")).toBeNull();
-    // A with/without split that lacks the with-audio side stays unknown, even next to a plain rate.
-    expect(estimateCost({ ...wan, pricing_skus: { duration_seconds_720p: 0.1, duration_seconds_without_audio_720p: 0.05 } }, 10, "720p")).toBeNull();
   });
 
   it("never picks under 720p: the lowest of 720p and up, else not selectable", () => {

@@ -29,11 +29,14 @@ interface Props {
   /** Why "สร้างคลิป" is off, or null when it can be pressed. */
   blockedReason: string | null;
   making: boolean;
+  /** A clip of this product exists: offer to open it instead of making another. */
+  hasClip: boolean;
+  onViewClip: () => void;
   onMake: () => void;
   onClose: () => void;
 }
 
-export function ProductDrawer({ row, blockedReason, making, onMake, onClose }: Props) {
+export function ProductDrawer({ row, blockedReason, making, hasClip, onViewClip, onMake, onClose }: Props) {
   const p = row.product;
   const images = p.images.filter((u) => typeof u === "string" && isShopeeImageUrl(u));
   const [shown, setShown] = useState(0);
@@ -96,9 +99,15 @@ export function ProductDrawer({ row, blockedReason, making, onMake, onClose }: P
         </div>
       </div>
       <div className="row">
-        <button className="btn btn-primary" disabled={blockedReason !== null} title={blockedReason ?? undefined} onClick={onMake}>
-          {making ? "กำลังสร้าง…" : "สร้างคลิป"}
-        </button>
+        {hasClip ? (
+          <button className="btn btn-primary" onClick={onViewClip}>
+            ดูคลิป
+          </button>
+        ) : (
+          <button className="btn btn-primary" disabled={blockedReason !== null} title={blockedReason ?? undefined} onClick={onMake}>
+            {making ? "กำลังสร้าง…" : "สร้างคลิป"}
+          </button>
+        )}
         {blockedReason && <span className="note">{blockedReason}</span>}
       </div>
     </Drawer>

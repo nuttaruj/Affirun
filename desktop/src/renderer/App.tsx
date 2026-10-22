@@ -11,7 +11,7 @@ import type { Product } from "../core/research/shopee";
 import type { ProductsSnapshot } from "../core/store/productStore";
 import { SCENES, TEXT_STYLES, TONES } from "../core/style/catalog";
 import { ClipsPage } from "./Clips";
-import { ProductsPage } from "./ProductsPage";
+import { existingClip, HAS_CLIP_TEXT, ProductsPage } from "./ProductsPage";
 import { Choices, Settings } from "./Settings";
 import { AccountPage, Sidebar, StatusStrip } from "./Shell";
 import { statusOf, type Alert, type ClipFilter } from "./model";
@@ -184,8 +184,10 @@ export function App() {
 
   // One click here confirms the whole round: it is the owner's go-ahead for every clip in it.
   const startQueue = async () => {
-    if (sel.length === 0) return;
-    const items: QueueItem[] = sel.map((id) => {
+    // A product that already has a clip is skipped: remove the old clip first to make a new one.
+    const todo = sel.filter((id) => !existingClip(clips, id));
+    if (todo.length === 0) return setStartNote(HAS_CLIP_TEXT);
+    const items: QueueItem[] = todo.map((id) => {
       const override = cleanTweak(tweaks[id]);
       return { productId: id, ...(override ? { override } : {}) };
     });
@@ -194,6 +196,7 @@ export function App() {
     if (await window.affirun.startQueue(items)) {
       setSelected((s) => s.filter((id) => !sel.includes(id)));
       dropTweaks(sel);
+      if (todo.length < sel.length) setStartNote(`ข้าม ${sel.length - todo.length} ตัวที่มีคลิปแล้ว`);
     } else setStartNote("เริ่มไม่ได้ ดูข้อความด้านล่าง");
   };
 
@@ -231,6 +234,11 @@ export function App() {
               setSelected([]);
             }}
             onMake={openDialog}
+            onViewClip={(id) => {
+              setOpenProduct(null);
+              setOpenClip(id);
+              go("clips");
+            }}
             onTweak={openTweak}
             onStartQueue={() => void startQueue()}
           />

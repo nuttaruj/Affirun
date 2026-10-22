@@ -76,15 +76,9 @@ export function unsupportedReason(info: VideoModelInfo | undefined, model: strin
 }
 
 /**
- * Models whose single plain `duration_seconds_<res>` price includes the audio they always generate. Allowlisted by id:
- * on other families the plain key is the no-audio rate (Kling lists plain 0.112 next to with_audio 0.168).
- * Wan 3.0: audio rides in the same pass at no extra charge, $0.10/s at 720p (Alibaba Model Studio and resellers, 2026-10-22).
- */
-export const PLAIN_PRICE_INCLUDES_AUDIO: readonly string[] = ["alibaba/wan-3.0", "alibaba/wan-3.0-prime"];
-
-/**
  * USD estimate for a clip WITH audio from pricing_skus; null when the audio price is unknown (→ not selectable).
- * A `duration_seconds_with_audio` rate wins; an allowlisted model with no audio-named key at all uses its plain rate.
+ * Only a `duration_seconds_with_audio` rate counts: a plain rate is the no-audio price on Kling, and Wan 3.0 (whose plain
+ * rate did include audio) was dropped 2026-10-22 for poor Thai speech.
  * `cents_per_*` keys are cents; others are USD.
  */
 export function estimateCost(info: VideoModelInfo, duration: number, resolution: string | null): number | null {
@@ -94,8 +88,6 @@ export function estimateCost(info: VideoModelInfo, duration: number, resolution:
   // A blank string would coerce to 0 and underestimate; treat it as absent.
   const val = (k: string) => (k in skus && String(skus[k]).trim() !== "" ? Number(skus[k]) : NaN);
   const keys = [`duration_seconds_with_audio_${res}`, "duration_seconds_with_audio"];
-  const audioNamed = Object.keys(skus).some((k) => /audio/i.test(k));
-  if (!audioNamed && canGenerateAudio(info) && PLAIN_PRICE_INCLUDES_AUDIO.includes(info.id)) keys.push(`duration_seconds_${res}`, "duration_seconds");
   const rate = keys.map(val).find(Number.isFinite);
   if (rate === undefined) return null;
   const imageKey = Object.keys(skus).find((k) => /image_input/.test(k));

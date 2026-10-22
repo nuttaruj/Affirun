@@ -10,6 +10,10 @@ import { ProductDrawer } from "./ProductDrawer";
 import { checklistOf, FILTERS, lastScanAt, SORTS, visibleRows, type ProductFilter, type ProductSort, type StepId } from "./model";
 import { fmtDateTime, Icon } from "./ui";
 
+/** The product's existing clip (any state but failed), which blocks a second one until it is removed. */
+export const existingClip = (clips: ClipsSnapshot, productId: string) => clips.views.find((v) => v.productId === productId && v.phase !== "failed");
+export const HAS_CLIP_TEXT = "มีคลิปแล้ว ลบคลิปเดิมก่อนถึงจะสร้างใหม่ได้";
+
 export interface Working {
   /** "ขั้น 2/3 · สร้างวิดีโอ" */
   step: string;
@@ -49,6 +53,8 @@ export interface ProductsPageProps {
   onSelect: (ids: string[]) => void;
   onClearSelected: () => void;
   onMake: (p: Product) => void;
+  /** Opens the clips page on this product's clip. */
+  onViewClip: (productId: string) => void;
   onTweak: (p: Product) => void;
   onStartQueue: () => void;
 }
@@ -83,7 +89,7 @@ export function ProductsPage(p: ProductsPageProps) {
     }
   };
 
-  const blocked = (id: string): string | null => (!settings ? "กำลังโหลดการตั้งค่า" : !p.keySet ? "ใส่ API key ในตั้งค่าก่อน" : !p.orReady ? "เลือกโมเดลวิดีโอในตั้งค่าก่อน" : p.isBusy(id) ? "กำลังมีงานสร้างคลิปอยู่" : null);
+  const blocked = (id: string): string | null => (!settings ? "กำลังโหลดการตั้งค่า" : !p.keySet ? "ใส่ API key ในตั้งค่าก่อน" : !p.orReady ? "เลือกโมเดลวิดีโอในตั้งค่าก่อน" : p.isBusy(id) ? "กำลังมีงานสร้างคลิปอยู่" : existingClip(clips, id) ? HAS_CLIP_TEXT : null);
   const open = p.openId ? snap.rows.find((r) => r.product.id === p.openId) : undefined;
   const q = clips.queue;
   const sel = p.selected;
@@ -175,16 +181,22 @@ export function ProductsPage(p: ProductsPageProps) {
               key={r.product.id}
               product={r.product}
               reason={r.reason}
-              clipped={r.clippedAt !== null}
+              clipped={existingClip(clips, r.product.id)?.phase === "done"}
               picked={sel.includes(r.product.id)}
               pointed={pointId === r.product.id}
               working={workingText(clips, r.product.id)}
               onPick={() => p.onToggle(r.product.id)}
               onOpen={() => p.setOpenId(r.product.id)}
             >
-              <button className="btn btn-primary btn-sm" disabled={blocked(r.product.id) !== null} title={blocked(r.product.id) ?? undefined} onClick={() => p.onMake(r.product)}>
+              {existingClip(clips, r.product.id) && !clips.busy.includes(r.product.id) ? (
+                <button className="btn btn-sm" title={HAS_CLIP_TEXT} onClick={(e) => { e.stopPropagation(); p.onViewClip(r.product.id); }}>
+                  ดูคลิป
+                </button>
+              ) : (
+                <button className="btn btn-primary btn-sm" disabled={blocked(r.product.id) !== null} title={blocked(r.product.id) ?? undefined} onClick={() => p.onMake(r.product)}>
                 {clips.busy.includes(r.product.id) ? "กำลังสร้าง…" : "สร้างคลิป"}
               </button>
+              )}
               {sel.includes(r.product.id) && (
                 <button className="btn btn-sm" onClick={() => p.onTweak(r.product)}>
                   ปรับสไตล์
@@ -210,6 +222,8 @@ export function ProductsPage(p: ProductsPageProps) {
           row={open}
           blockedReason={blocked(open.product.id)}
           making={clips.busy.includes(open.product.id)}
+          hasClip={!!existingClip(clips, open.product.id) && !clips.busy.includes(open.product.id)}
+          onViewClip={() => p.onViewClip(open.product.id)}
           onMake={() => p.onMake(open.product)}
           onClose={() => p.setOpenId(null)}
         />
