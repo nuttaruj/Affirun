@@ -43,18 +43,13 @@ export const PAGE_STATE_SCRIPT = `(() => {
  */
 export const NEXT_BUTTON_SCRIPT = `(() => {
   if (location.origin !== "${SHOPEE_ORIGIN}") return "offsite";
-  const SELECTORS = [
-    '.ant-pagination-next', '.eds-pager__button-next', '.shopee-pager__button-next',
-    'button[aria-label="Next Page" i]', 'li[title="Next Page" i]', '[aria-label="Next page" i]', '[aria-label*="next" i]',
-  ];
+  // The affiliate offer page's own pager (seen live 2026-10-22): <span class="page-item page-next">, "disabled" on the last page.
+  const SELECTORS = ['.PaginationNoTotal__wrap .page-item.page-next', '.ant-pagination-next'];
   const shown = (el) => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
   let el = null;
   for (const s of SELECTORS) {
     el = Array.from(document.querySelectorAll(s)).find(shown) || null;
     if (el) break;
-  }
-  if (!el) {
-    el = Array.from(document.querySelectorAll('button, li')).find((b) => shown(b) && /^(next|ถัดไป|>)$/i.test((b.textContent || '').trim())) || null;
   }
   if (!el) return "missing";
   const target = el.querySelector('button') || el;

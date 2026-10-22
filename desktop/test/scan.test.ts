@@ -313,6 +313,19 @@ describe("page driver", () => {
     expect(NEXT_BUTTON_SCRIPT.indexOf("location.origin")).toBeLessThan(NEXT_BUTTON_SCRIPT.indexOf(".click()"));
   });
 
+  it("the next-button script clicks the live pager's page-next span and stops when it is disabled", () => {
+    const run = (className: string) => {
+      const asked: string[] = [];
+      const clicked: string[] = [];
+      const next = { offsetWidth: 16, getClientRects: () => [1], click: () => void clicked.push("next"), querySelector: () => null, getAttribute: () => null, className };
+      const doc = { querySelectorAll: (s: string) => (asked.push(s), s === ".PaginationNoTotal__wrap .page-item.page-next" ? [next] : []) };
+      const result = new Function("location", "document", `return ${NEXT_BUTTON_SCRIPT}`)({ origin: "https://affiliate.shopee.co.th" }, doc);
+      return { result, clicked, first: asked[0] };
+    };
+    expect(run("fa page-item page-next")).toEqual({ result: "clicked", clicked: ["next"], first: ".PaginationNoTotal__wrap .page-item.page-next" });
+    expect(run("fa page-item page-next disabled")).toMatchObject({ result: "disabled", clicked: [] });
+  });
+
   it("an off-site answer from the script stops the scan like a missing button", async () => {
     const d = createPageDriver({ loadURL: async () => undefined, getURL: () => OFFER_URL, executeJavaScript: async () => "offsite" });
     expect(await d.clickNext()).toBe("missing");
