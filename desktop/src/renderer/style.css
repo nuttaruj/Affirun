@@ -1,0 +1,21 @@
+* { box-sizing: border-box; }
+html, body, #root { height: 100%; margin: 0; }
+body { font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; color: #1c1c1e; background: #f5f5f7; }
+.shell { position: relative; height: 100%; }
+.tabbar { position: absolute; top: 0; left: 0; right: 440px; height: 48px; display: flex; gap: 8px; align-items: flex-end; padding: 0 8px; background: #e8e8ed; }
+.tab { display: flex; border-radius: 8px 8px 0 0; background: #d1d1d6; overflow: hidden; }
+.tab.active { background: #fff; }
+.tab button { border: 0; background: transparent; padding: 8px 12px; font: inherit; cursor: pointer; }
+.tab-logout { color: #8e8e93; font-size: 11px; }
+.panel { position: absolute; top: 0; right: 0; bottom: 0; width: 440px; padding: 12px; overflow-y: auto; background: #fff; border-left: 1px solid #d1d1d6; }
+.panel header { display: flex; align-items: center; gap: 8px; }
+.panel h1 { font-size: 16px; margin: 0; flex: 1; }
+.chip { background: #0a84ff; color: #fff; border-radius: 10px; padding: 2px 10px; font-weight: 600; }
+.muted { color: #8e8e93; }
+.notice { background: #fff4d6; border-radius: 6px; padding: 6px 8px; }
+.rows { list-style: none; margin: 8px 0 0; padding: 0; }
+.rows li { display: flex; gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid #f0f0f3; }
+.rank { width: 22px; text-align: right; color: #8e8e93; }
+.info { flex: 1; min-width: 0; }
+.title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.score { font-weight: 600; }
