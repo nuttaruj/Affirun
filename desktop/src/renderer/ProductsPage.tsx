@@ -10,6 +10,23 @@ import { ProductDrawer } from "./ProductDrawer";
 import { checklistOf, FILTERS, lastScanAt, SORTS, visibleRows, type ProductFilter, type ProductSort, type StepId } from "./model";
 import { fmtDateTime, Icon } from "./ui";
 
+export interface Working {
+  /** "ขั้น 2/3 · สร้างวิดีโอ" */
+  step: string;
+  /** The engine's own latest line, e.g. which part it is on. */
+  detail: string;
+}
+
+const STEPS = ["วางแผน", "สร้างวิดีโอ", "ใส่ตัวหนังสือ"];
+
+/** What covers a product's picture while its clip is being made, else null. */
+export function workingText(clips: ClipsSnapshot, productId: string): Working | null {
+  if (!clips.busy.includes(productId)) return null;
+  const v = clips.views.find((x) => x.productId === productId);
+  const i = v?.message === "กำลังใส่ตัวหนังสือ" ? 2 : v?.stage === "generating" ? 1 : 0;
+  return { step: `ขั้น ${i + 1}/${STEPS.length} · ${STEPS[i]}`, detail: v?.message ?? "กำลังเริ่ม" };
+}
+
 export interface ProductsPageProps {
   snap: ProductsSnapshot;
   scan: ScanState;
@@ -161,6 +178,7 @@ export function ProductsPage(p: ProductsPageProps) {
               clipped={r.clippedAt !== null}
               picked={sel.includes(r.product.id)}
               pointed={pointId === r.product.id}
+              working={workingText(clips, r.product.id)}
               onPick={() => p.onToggle(r.product.id)}
               onOpen={() => p.setOpenId(r.product.id)}
             >

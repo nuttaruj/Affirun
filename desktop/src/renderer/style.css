@@ -186,3 +186,11 @@ body { font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Helvetica Neue", "Tho
 .dialog { background: var(--surface); border-radius: 12px; padding: 16px; width: 100%; max-width: 440px; max-height: 90%; overflow-y: auto; }
 .dialog-title { font-weight: 600; margin: 0 0 6px; }
 .dialog-actions { display: flex; gap: 6px; justify-content: flex-end; margin-top: 10px; flex-wrap: wrap; }
+
+.thumb-busy { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; background: color-mix(in srgb, var(--bg) 72%, transparent); color: var(--text); font-size: 13px; backdrop-filter: blur(2px); }
+.spinner { width: 36px; height: 36px; border-radius: 50%; border: 3px solid color-mix(in srgb, var(--accent) 22%, transparent); border-top-color: var(--accent); animation: spin 0.9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2.4s; } }
+.busy-step { font-weight: 600; }
+.busy-detail { color: var(--muted, inherit); font-size: 12px; text-align: center; padding: 0 12px; }
+.busy-clock { font-size: 12px; opacity: 0.7; }
