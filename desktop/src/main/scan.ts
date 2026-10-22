@@ -5,7 +5,7 @@ export const SCAN_TARGET = 100;
 /** The owner's rule: click next 1 s after the previous page's product list arrived, never earlier. */
 export const CLICK_DELAY_MS = 1000;
 export const RESPONSE_TIMEOUT_MS = 15_000;
-/** Hard ceiling per round, and how many pages in a row may add nothing new before the round stops. */
+/** Hard ceiling per round, and how many pages in a row may add no id not yet seen this round before the round stops. */
 export const MAX_PAGES = 30;
 export const MAX_STALE_PAGES = 5;
 
@@ -29,10 +29,10 @@ export interface ScanDeps {
 }
 
 const STOP_TEXT: Record<string, string> = {
-  enough: "ได้สินค้าใหม่ครบแล้ว",
+  enough: "อ่านสินค้าล่าสุดครบ 100 ตัวแล้ว",
   lastPage: "หมดหน้าแล้ว",
   pageCap: "สแกนครบ 30 หน้าแล้ว จึงหยุด (เพดานต่อรอบ)",
-  stale: "5 หน้าติดกันไม่มีสินค้าใหม่ จึงหยุด",
+  stale: "5 หน้าติดกันไม่มีสินค้าที่ยังไม่เคยอ่านในรอบนี้ จึงหยุด",
   owner: "คุณกดหยุด",
   login: "กรุณาเข้าสู่ระบบก่อน แล้วกดสแกนอีกครั้ง",
   captcha: "Shopee ขอให้ยืนยันตัวตน (captcha) จึงหยุด ทำให้เสร็จในหน้าเว็บแล้วกดสแกนอีกครั้ง",
@@ -57,10 +57,12 @@ export class Scanner {
   private buffered = false;
   private lastCount = 0;
   private baseline: ReadonlySet<string> = new Set();
+  /** Distinct ids seen this round (old or new), and the subset that was not in the store before the round. */
+  private seen = new Set<string>();
   private fresh = new Set<string>();
 
   constructor(private readonly d: ScanDeps) {
-    this.state = { running: false, page: 0, newCount: 0, target: d.target ?? SCAN_TARGET, reason: null };
+    this.state = { running: false, page: 0, newCount: 0, seenCount: 0, target: d.target ?? SCAN_TARGET, reason: null };
   }
 
   snapshot(): ScanState {
@@ -79,7 +81,10 @@ export class Scanner {
   /** Call for every parsed list response, after the products were stored. An empty list counts as a response. */
   onList(products: readonly Product[], rawCount: number): void {
     if (!this.running) return;
-    for (const p of products) if (!this.baseline.has(p.id)) this.fresh.add(p.id);
+    for (const p of products) {
+      this.seen.add(p.id);
+      if (!this.baseline.has(p.id)) this.fresh.add(p.id);
+    }
     this.lastCount = rawCount; // the response's own item count: only a truly empty list means the last page
     if (this.waiter?.forResponse) this.waiter.done("response");
     else this.buffered = true;
@@ -114,9 +119,10 @@ export class Scanner {
     this.running = true;
     this.stopping = false;
     this.buffered = false;
+    this.seen = new Set();
     this.fresh = new Set();
     this.baseline = new Set();
-    this.publish({ running: true, page: 0, newCount: 0, reason: null });
+    this.publish({ running: true, page: 0, newCount: 0, seenCount: 0, reason: null });
     let why = "error";
     try {
       this.baseline = await this.d.knownIds();
@@ -126,7 +132,7 @@ export class Scanner {
     } finally {
       this.running = false;
       this.waiter = null;
-      this.publish({ running: false, newCount: this.fresh.size, reason: STOP_TEXT[why] ?? STOP_TEXT["error"]! });
+      this.publish({ running: false, newCount: this.fresh.size, seenCount: this.seen.size, reason: STOP_TEXT[why] ?? STOP_TEXT["error"]! });
     }
   }
 
@@ -152,10 +158,11 @@ export class Scanner {
       const got = await this.wait(RESPONSE_TIMEOUT_MS, true);
       if (got === "stopped") return "owner";
       if (got === "timeout") return (await this.blocked()) ?? "timeout";
-      this.publish({ page, newCount: this.fresh.size });
-      stale = this.fresh.size === before ? stale + 1 : 0;
-      before = this.fresh.size;
-      if (this.fresh.size >= target) return "enough";
+      this.publish({ page, newCount: this.fresh.size, seenCount: this.seen.size });
+      // stale = a page that added no id this round has not seen yet (a pager repeating one page), not "no new products"
+      stale = this.seen.size === before ? stale + 1 : 0;
+      before = this.seen.size;
+      if (this.seen.size >= target) return "enough";
       if (page >= MAX_PAGES) return "pageCap";
       if (stale >= MAX_STALE_PAGES) return "stale";
       if (this.lastCount === 0) return "lastPage";

@@ -52,6 +52,9 @@ export interface TabsState {
 export interface ScanState {
   running: boolean;
   page: number;
+  /** Distinct products read this round, old or new. The round stops at `target` of these. */
+  seenCount: number;
+  /** Of those, how many were not in the store before the round. */
   newCount: number;
   target: number;
   reason: string | null;

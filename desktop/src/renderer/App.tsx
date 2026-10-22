@@ -29,7 +29,7 @@ const baht = (n: number | null) => (n === null ? "-" : `฿${n.toLocaleString("t
 export function App() {
   const [tabs, setTabs] = useState<TabsState>({ active: "shopee", notice: null });
   const [snap, setSnap] = useState<ProductsSnapshot>(EMPTY);
-  const [scan, setScan] = useState<ScanState>({ running: false, page: 0, newCount: 0, target: 100, reason: null });
+  const [scan, setScan] = useState<ScanState>({ running: false, page: 0, newCount: 0, seenCount: 0, target: 100, reason: null });
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [clips, setClips] = useState<ClipsSnapshot>(EMPTY_CLIPS);
   const [catalog, setCatalog] = useState<VideoModelInfo[]>([]);
@@ -200,7 +200,7 @@ export function App() {
           )}
           {(scan.running || scan.page > 0) && (
             <span className="muted">
-              หน้า {scan.page}, ใหม่ {scan.newCount}/{scan.target}
+              หน้า {scan.page} · อ่าน {scan.seenCount}/{scan.target} · ใหม่ {scan.newCount}
             </span>
           )}
         </div>

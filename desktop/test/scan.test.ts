@@ -36,21 +36,19 @@ beforeEach(() => vi.useFakeTimers({ now: 1_000_000 }));
 afterEach(() => vi.useRealTimers());
 
 describe("Scanner", () => {
-  it("stops at 100 new products, counting ids that were not in the store before the round", async () => {
+  it("stops once the round has read 100 distinct products, old or new, and still counts the new ones", async () => {
     const { page, scanner, states } = setup(["p0", "p1", "p2"]);
     const run = scanner.start();
     await flush();
     scanner.onList(batch(0, 50), 50); // 47 new (p0..p2 known)
     await vi.advanceTimersByTimeAsync(CLICK_DELAY_MS);
     expect(page.clicks).toHaveLength(1);
-    scanner.onList(batch(50, 50), 50); // 97 new
-    await vi.advanceTimersByTimeAsync(CLICK_DELAY_MS);
-    scanner.onList(batch(100, 10), 10); // 107 new
+    scanner.onList(batch(50, 50), 50); // 100 seen, 97 new
     await run;
     const last = states.at(-1)!;
-    expect(last).toMatchObject({ running: false, page: 3, newCount: 107 });
-    expect(last.reason).toContain("ครบ");
-    expect(page.clicks).toHaveLength(2);
+    expect(last).toMatchObject({ running: false, page: 2, seenCount: 100, newCount: 97 });
+    expect(last.reason).toBe("อ่านสินค้าล่าสุดครบ 100 ตัวแล้ว");
+    expect(page.clicks).toHaveLength(1);
   });
 
   it("does not count the same new product twice", async () => {
@@ -61,7 +59,7 @@ describe("Scanner", () => {
     await vi.advanceTimersByTimeAsync(CLICK_DELAY_MS);
     scanner.onList(batch(5, 10), 10); // p5..p9 repeat
     await flush();
-    expect(states.filter((s) => s.running).at(-1)).toMatchObject({ page: 2, newCount: 15 });
+    expect(states.filter((s) => s.running).at(-1)).toMatchObject({ page: 2, seenCount: 15, newCount: 15 });
     scanner.stop();
     await run;
   });
@@ -141,25 +139,41 @@ describe("Scanner", () => {
     expect(page.clicks).toHaveLength(MAX_PAGES - 1);
   });
 
-  it("stops after 5 pages in a row with no new ids, and a new id resets the count", async () => {
-    const { page, scanner, states } = setup(batch(0, 10).map((p) => p.id));
+  it("a round over all-known products stops at 100 seen (5 pages x 20), not as stale", async () => {
+    const known = batch(0, 100);
+    const { page, scanner, states } = setup(known.map((p) => p.id));
     const run = scanner.start();
     await flush();
-    const seen = batch(0, 10); // all known
-    for (let i = 0; i < MAX_STALE_PAGES - 1; i++) {
-      scanner.onList(seen, 10);
+    for (let i = 0; i < 5; i++) {
+      scanner.onList(known.slice(i * 20, i * 20 + 20), 20);
       await vi.advanceTimersByTimeAsync(CLICK_DELAY_MS);
     }
-    scanner.onList(batch(100, 1), 1); // one new: resets
+    await run;
+    expect(states.at(-1)).toMatchObject({ running: false, page: 5, seenCount: 100, newCount: 0 });
+    expect(states.at(-1)!.reason).toBe("อ่านสินค้าล่าสุดครบ 100 ตัวแล้ว");
+    expect(page.clicks).toHaveLength(4);
+  });
+
+  it("stops after 5 pages in a row that add no id seen this round (a pager repeating one page); an unseen id resets the count", async () => {
+    const { page, scanner, states } = setup();
+    const run = scanner.start();
+    await flush();
+    const same = batch(0, 10);
+    for (let i = 0; i < MAX_STALE_PAGES; i++) {
+      // page 1 adds 10 ids; pages 2..5 repeat it (stale 1..4)
+      scanner.onList(same, 10);
+      await vi.advanceTimersByTimeAsync(CLICK_DELAY_MS);
+    }
+    scanner.onList(batch(100, 1), 1); // an id not seen yet: resets
     await vi.advanceTimersByTimeAsync(CLICK_DELAY_MS);
     expect(states.at(-1)!.running).toBe(true);
     for (let i = 0; i < MAX_STALE_PAGES; i++) {
-      scanner.onList(seen, 10);
+      scanner.onList(same, 10);
       await vi.advanceTimersByTimeAsync(CLICK_DELAY_MS);
     }
     await run;
     expect(states.at(-1)!.reason).toContain("5 หน้าติดกัน");
-    expect(page.clicks).toHaveLength(MAX_STALE_PAGES - 1 + 1 + MAX_STALE_PAGES - 1);
+    expect(page.clicks).toHaveLength(10);
   });
 
   it("stops at a login page without waiting for a response, and a new press restarts", async () => {
