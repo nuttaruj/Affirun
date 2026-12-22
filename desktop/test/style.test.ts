@@ -219,14 +219,23 @@ describe("clip defaults storage", () => {
   };
 
   it("gives the spec defaults when nothing is saved", async () => {
-    expect(await store().get()).toEqual({ scene: "pov", tone: "friendly", text: "minimal", seconds: 10, character: { type: "none" }, banned: [], pronunciations: [] });
+    expect(await store().get()).toEqual({ scene: "pov", tone: "friendly", text: "minimal", autoLength: true, seconds: 10, character: { type: "none" }, banned: [], pronunciations: [] });
+  });
+
+  it("only an explicit false turns the system-picked length off", () => {
+    expect(cleanClipDefaults({ seconds: 10 }).autoLength).toBe(true);
+    expect(cleanClipDefaults({ autoLength: "no" }).autoLength).toBe(true);
+    // a length picked by hand before the choice existed is kept
+    expect(cleanClipDefaults({ seconds: 30 })).toMatchObject({ autoLength: false, seconds: 30 });
+    expect(cleanClipDefaults({ autoLength: true, seconds: 30 }).autoLength).toBe(true);
+    expect(cleanClipDefaults({ autoLength: false, seconds: 20 })).toMatchObject({ autoLength: false, seconds: 20 });
   });
 
   it("round-trips one JSON file", async () => {
     const { io, get, set } = store();
     const d = defaults({ scene: "random", tone: "soft", text: "neon", seconds: 30, character: { type: "thai_person", gender: "male", age: "40s+" }, banned: ["ดีที่สุด"], pronunciations: [{ written: "Xiaomi", spoken: "เสี่ยวหมี่" }] });
     await set(d);
-    expect(Object.keys(JSON.parse(io.text!))).toEqual(["provider", "openrouterModel", "clipDefaults"]);
+    expect(Object.keys(JSON.parse(io.text!))).toEqual(["provider", "openrouterModel", "clipDefaults", "autopilot"]);
     expect(await get()).toEqual(d);
   });
 
@@ -259,7 +268,7 @@ describe("clip defaults storage", () => {
   it("cleans untrusted stored values field by field", () => {
     expect(
       cleanClipDefaults({ scene: "nope", tone: "fun", text: 3, seconds: 25, character: { type: "animal_3d", kind: "dragon" }, banned: ["a", 1, "  ", " b "], pronunciations: [{ written: "x", spoken: "" }, { written: " y ", spoken: " z " }, 5] }),
-    ).toEqual({ scene: "pov", tone: "fun", text: "minimal", seconds: 10, character: { type: "animal_3d", kind: "bear" }, banned: ["a", "b"], pronunciations: [{ written: "y", spoken: "z" }] });
+    ).toEqual({ scene: "pov", tone: "fun", text: "minimal", autoLength: true, seconds: 10, character: { type: "animal_3d", kind: "bear" }, banned: ["a", "b"], pronunciations: [{ written: "y", spoken: "z" }] });
     expect(cleanClipDefaults("garbage")).toEqual(DEFAULT_CLIP_DEFAULTS);
   });
 });

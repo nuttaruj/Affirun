@@ -59,6 +59,7 @@ export function Drawer({ title, onClose, children }: { title: string; onClose: (
 const ICONS = {
   products: "M3 7l9-4 9 4v10l-9 4-9-4V7zM3 7l9 4 9-4M12 11v10",
   clips: "M4 5h16v14H4zM10 9l5 3-5 3z",
+  autopilot: "M12 3a9 9 0 109 9M12 7v5l3 2M17 3l4 2-2 4",
   account: "M12 12a4 4 0 100-8 4 4 0 000 8zM4 21c0-4 3.6-7 8-7s8 3 8 7",
   settings: "M4 7h10M18 7h2M4 17h2M10 17h10M16 4v6M8 14v6",
   check: "M5 12.5l4.5 4.5L19 7.5",

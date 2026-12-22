@@ -59,17 +59,25 @@ export const NEXT_BUTTON_SCRIPT = `(() => {
   return "clicked";
 })()`;
 
+const LOAD_LIMIT_MS = 60_000;
+const SCRIPT_LIMIT_MS = 15_000;
+/** A page that never answers ends the round instead of holding the scanner for ever. */
+function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let t: ReturnType<typeof setTimeout>;
+  return Promise.race([p, new Promise<never>((_, no) => (t = setTimeout(() => no(new Error(`${what} timed out`)), ms)))]).finally(() => clearTimeout(t));
+}
+
 export function createPageDriver(wc: PageLike): PageDriver {
   return {
     async load() {
       // A redirect to the login page can abort the first load (ERR_ABORTED); the address is checked right after.
-      await wc.loadURL(OFFER_URL).catch(() => undefined);
+      await within(wc.loadURL(OFFER_URL).catch(() => undefined), LOAD_LIMIT_MS, "load");
     },
     async inspect(): Promise<PageKind> {
       const byUrl = classifyUrl(wc.getURL());
       if (byUrl !== "ok") return byUrl;
       try {
-        const r = await wc.executeJavaScript(PAGE_STATE_SCRIPT);
+        const r = await within(wc.executeJavaScript(PAGE_STATE_SCRIPT), SCRIPT_LIMIT_MS, "inspect");
         return r === "captcha" || r === "login" ? r : "ok";
       } catch {
         return "other";
@@ -77,7 +85,7 @@ export function createPageDriver(wc: PageLike): PageDriver {
     },
     async clickNext(): Promise<ClickResult> {
       try {
-        const r = await wc.executeJavaScript(NEXT_BUTTON_SCRIPT);
+        const r = await within(wc.executeJavaScript(NEXT_BUTTON_SCRIPT), SCRIPT_LIMIT_MS, "click");
         return r === "clicked" || r === "disabled" ? r : "missing";
       } catch {
         return "missing";

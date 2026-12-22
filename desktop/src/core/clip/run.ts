@@ -17,7 +17,7 @@ import type { ProductInput } from "../plan/schema";
 import type { Product } from "../research/shopee";
 import { geminiAdapter, openRouterAdapter, type Adapter } from "./adapters";
 import { PLANNER_USD_ESTIMATE, estimate } from "./cost";
-import { isClipJob, segmentsDone, totalCost, type ClipJob, type ClipProgress, type ClipResult } from "./job";
+import { UNFINISHED_STATES, isClipJob, segmentsDone, totalCost, type ClipJob, type ClipProgress, type ClipResult } from "./job";
 import { RESUME_LOCK, itemLock, tryLock } from "./locks";
 
 /** Tries per send when the provider answers 429 (nothing was created); not retried further in this run. */
@@ -45,6 +45,8 @@ export interface ClipDeps {
   provider?: "gemini" | "openrouter";
   /** Header-only OpenRouter key, never written to a job. */
   openrouterKey?: string;
+  /** Asked right before every paid video request of a resume. A text = do not send: the job stays paused as saved (polls and downloads go on). */
+  maySend?: (job: ClipJob) => Promise<string | null>;
   /** OpenRouter video model id for new clips. */
   openrouterModel?: string;
 }
@@ -53,6 +55,8 @@ export interface ClipOptions {
   seconds: number;
   /** Must be exactly true: the caller has shown the estimate and the user agreed to spend. */
   confirm: boolean;
+  /** The autopilot started it (see ClipJob.auto). */
+  auto?: boolean;
   /** Already resolved by the caller (resolveStyle); runClip never draws. Absent = the old behavior (pov / friendly / no on-screen text). */
   style?: ResolvedStyle;
 }
@@ -176,6 +180,12 @@ function causeText(reason: string | undefined): string {
 /** Sends segment k; true = id saved. false = the job was settled or paused (recorded, nothing lost). `{rejected}` = the provider answered 4xx (job saved as failed). */
 async function sendSegment(c: Ctx, job: ClipJob, k: number): Promise<boolean | { rejected: number }> {
   const seg = job.segments[k]!;
+  const held = await c.deps.maySend?.(job);
+  if (held) {
+    // Nothing is written: the saved job is exactly what a later resume needs.
+    job.reason = held;
+    return false;
+  }
   const pre = await c.ad.preflight?.(job);
   if (pre) {
     job.reason = c.ad.redact(pre.reason);
@@ -211,7 +221,13 @@ async function sendSegment(c: Ctx, job: ClipJob, k: number): Promise<boolean | {
         // 429: nothing was created. Back off; after the cap the job stays resumable.
         if (tries < MAX_RATE_LIMIT_TRIES) {
           await c.sleep((c.deps.retryBaseMs ?? 1000) * 2 ** (tries - 1));
-          continue;
+          // The switch may have been turned off during the wait. The 429 created nothing, so the segment is simply still to send.
+          const stop = await c.deps.maySend?.(job);
+          if (!stop) continue;
+          seg.status = "pending";
+          job.reason = stop;
+          await save(c, job, stop);
+          return false;
         }
         seg.status = "pending";
         job.reason = c.ad.redact(`segment ${k}: rate limited (429) ${tries} times, resume later`);
@@ -279,7 +295,8 @@ async function advance(c: Ctx, job: ClipJob): Promise<ClipResult> {
         return result(job);
       }
       seg.status = "completed";
-      seg.costUsd = st.costUsd ?? 0;
+      // A finished clip was billed: with no price in the answer it counts at the estimate, never at zero.
+      seg.costUsd = st.costUsd ?? Math.max(0, (job.estimateUsd ?? 0) - PLANNER_USD_ESTIMATE) / job.segments.length;
       seg.finishedAt = (c.deps.now?.() ?? new Date()).toISOString();
       await softSave(c, job, `segment ${k} completed`);
     } catch (e) {
@@ -327,6 +344,8 @@ interface NewJob {
   seconds: number;
   requestedSeconds: number;
   segments: number;
+  estimateUsd: number;
+  auto?: boolean;
   provider?: "openrouter";
   model?: string;
 }
@@ -345,6 +364,8 @@ async function startJob(c: Ctx, product: Product, images: InlineImage[], n: NewJ
     segments: Array.from({ length: n.segments }, () => ({ status: "pending" as const })),
     costUsd: 0,
     costEstimated: true,
+    estimateUsd: n.estimateUsd,
+    ...(n.auto ? { auto: true as const } : {}),
     style,
     ...(n.provider ? { provider: n.provider, model: n.model } : {}),
   };
@@ -416,7 +437,7 @@ async function runGemini(product: Product, opts: ClipOptions, deps: ClipDeps): P
   const images = await (deps.images ?? noImages)(product.images);
   const client = geminiClient(deps);
   const c = makeCtx(deps, geminiAdapter(client), async () => images);
-  return startJob(c, product, images, { seconds: est.seconds, requestedSeconds: est.requestedSeconds, segments: est.segments }, createGeminiChat(client), opts.style ?? LEGACY_STYLE, undefined, GEMINI_PLANNER_MODELS);
+  return startJob(c, product, images, { seconds: est.seconds, requestedSeconds: est.requestedSeconds, segments: est.segments, estimateUsd: est.usd, auto: opts.auto }, createGeminiChat(client), opts.style ?? LEGACY_STYLE, undefined, GEMINI_PLANNER_MODELS);
 }
 
 async function runOpenRouter(product: Product, opts: ClipOptions, deps: ClipDeps): Promise<ClipResult> {
@@ -433,7 +454,7 @@ async function runOpenRouter(product: Product, opts: ClipOptions, deps: ClipDeps
   const images = await (deps.images ?? noImages)(product.images);
   const c = makeCtx(deps, openRouterAdapter(client), async () => images);
   // The planner's narration budget scales with the real length (planFull assumes a 10 s base).
-  return startJob(c, product, images, { seconds: est.seconds, requestedSeconds: est.requestedSeconds, segments: 1, provider: "openrouter", model }, createOpenRouterChat(client), opts.style ?? LEGACY_STYLE, (DEFAULT_MAX_THAI_CHARS_PER_SECOND * est.seconds) / 10);
+  return startJob(c, product, images, { seconds: est.seconds, requestedSeconds: est.requestedSeconds, segments: 1, estimateUsd: est.usd, auto: opts.auto, provider: "openrouter", model }, createOpenRouterChat(client), opts.style ?? LEGACY_STYLE, (DEFAULT_MAX_THAI_CHARS_PER_SECOND * est.seconds) / 10);
 }
 
 /**
@@ -471,7 +492,7 @@ export async function resumeJobs(deps: ClipDeps): Promise<ClipResult[]> {
   const all = await tryLock(RESUME_LOCK, async () => {
     const out: ClipResult[] = [];
     for (const j of await listJobs(deps.db)) {
-      if (!isClipJob(j) || j.dismissed || (j.state !== "planning" && j.state !== "generating" && j.state !== "download_failed")) continue;
+      if (!isClipJob(j) || j.dismissed || !UNFINISHED_STATES.has(j.state)) continue;
       const orJob = j.provider === "openrouter";
       if (j.state !== "planning" && !(orJob ? deps.openrouterKey : deps.apiKey)) {
         out.push(untouched(j, `ต้องใส่ key ของ ${providerOf(j)} เพื่อทำต่อ`));

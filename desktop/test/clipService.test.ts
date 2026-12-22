@@ -18,7 +18,7 @@ beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "affirun-svc-"));
 });
 afterEach(async () => {
-  await rm(root, { recursive: true, force: true });
+  await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }); // a late job write may still land
 });
 
 const OR_KEY = "sk-or-v1-FAKE-test-key-0123456789";
@@ -233,5 +233,39 @@ describe("clip files for the posters", () => {
     expect((await svc.readClip("job-1.overlay"))?.length).toBe(4);
     expect((await svc.readClip("job-1"))?.length).toBeGreaterThan(0);
     for (const bad of ["../keys", "keys.json", "../../etc/passwd", "job-1/../job-1", "", null, 7, "job-1.json"]) expect(await svc.readClip(bad)).toBeNull();
+  });
+});
+
+describe("autopilot in the service (fake provider)", () => {
+  const rowsOf = (n: number) => async () =>
+    Array.from({ length: n }, (_, i) => ({ rank: i + 1, score: 9, reason: "", clippedAt: null, firstSeenAt: NOW.toISOString(), lastSeenAt: NOW.toISOString(), product: product({ id: `shopee:${i + 1}`, itemId: String(i + 1) }) }));
+
+  it("sends nothing until it is switched on, then stops at the money limit; the consent survives a restart", async () => {
+    const { svc, fake } = await make({ segments: 1 }, { rows: rowsOf(6) });
+    await svc.setKey("gemini", KEY);
+    await svc.setClipDefaults({ autoLength: false, seconds: 10 });
+    await svc.mount();
+    expect(fake.posts()).toHaveLength(0);
+    await svc.setAutopilot({ dailyCapUsd: 2.5 });
+    expect(fake.posts()).toHaveLength(0);
+    await svc.setAutopilot({ enabled: true });
+    await vi.waitFor(() => expect(svc.autopilotView().text).toContain("เพดาน"), { timeout: 5000 });
+    expect(fake.interactionPosts()).toHaveLength(2);
+    expect(svc.autopilotView().spentToday).toBeLessThanOrEqual(2.5);
+    svc.dispose();
+
+    const again = await make({ segments: 1 }, { rows: rowsOf(6) });
+    await again.svc.mount();
+    await vi.waitFor(() => expect(again.svc.autopilotView().text).toContain("เพดาน"), { timeout: 5000 });
+    expect(again.svc.autopilotView().enabled).toBe(true);
+    expect(again.fake.interactionPosts()).toHaveLength(0);
+    again.svc.dispose();
+  });
+
+  it("a switch-off sent together with a limit change is never lost", async () => {
+    const { svc } = await make();
+    await svc.setAutopilot({ enabled: true });
+    await Promise.all([svc.setAutopilot({ clipsPerDay: 5 }), svc.setAutopilot({ enabled: false }), svc.setAutopilot({ dailyCapUsd: 7 })]);
+    expect(svc.autopilotView()).toMatchObject({ enabled: false, clipsPerDay: 5, dailyCapUsd: 7 });
   });
 });

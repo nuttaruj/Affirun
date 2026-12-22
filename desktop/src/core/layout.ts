@@ -1,11 +1,11 @@
 import { PLATFORMS, type Platform } from "./platforms";
 
-export const PAGES = ["products", "clips", "account", "settings"] as const;
+export const PAGES = ["products", "clips", "autopilot", "account", "settings"] as const;
 export type Page = (typeof PAGES)[number];
 
 export const isPage = (v: unknown): v is Page => typeof v === "string" && (PAGES as readonly string[]).includes(v);
 
-export const PAGE_LABEL: Record<Page, string> = { products: "สินค้า", clips: "คลิป", account: "บัญชี", settings: "ตั้งค่า" };
+export const PAGE_LABEL: Record<Page, string> = { products: "สินค้า", clips: "คลิป", autopilot: "Autopilot", account: "บัญชี", settings: "ตั้งค่า" };
 
 /** These three must equal --sidebar-w, --strip-h and --acctbar-h in renderer/style.css (a test checks it). */
 export const SIDEBAR_WIDTH = 168;

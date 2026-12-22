@@ -151,7 +151,7 @@ describe("source rules", () => {
     const channels = [...sourceOf("core/ipc.ts").matchAll(/^\s+(\w+): "[a-zA-Z]+:[a-zA-Z]+",?$/gm)].map((m) => m[1]!);
     expect(channels.length).toBeGreaterThan(20);
     // main pushes these; the renderer never calls them
-    const pushed = ["productsChanged", "tabsState", "clipsChanged", "overlayRequest", "scanState"];
+    const pushed = ["productsChanged", "tabsState", "clipsChanged", "overlayRequest", "scanState", "autopilotChanged"];
     for (const name of channels.filter((c) => !pushed.includes(c))) expect(index, name).toContain(`CH.${name}`);
   });
 

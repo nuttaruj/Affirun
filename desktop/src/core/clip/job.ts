@@ -3,6 +3,8 @@ import type { SegmentedPlan } from "../plan/schema";
 import type { ResolvedStyle } from "../style/catalog";
 
 export type JobState = "planning" | "generating" | "done" | "failed" | "needs_reconcile" | "download_failed";
+/** Not settled: a resume can continue these. */
+export const UNFINISHED_STATES: ReadonlySet<string> = new Set<JobState>(["planning", "generating", "download_failed"]);
 export type SegmentStatus = "pending" | "submitting" | "submitted" | "completed" | "failed";
 
 export interface ClipSegment {
@@ -34,6 +36,10 @@ export interface ClipJob extends Job {
   /** planner + completed segments, always an estimate. */
   costUsd: number;
   costEstimated: true;
+  /** Started by the autopilot, so its switch is the consent to finish it. A clip the owner started is only ever paid for on the owner's click. */
+  auto?: true;
+  /** What the whole clip was expected to cost when it began (the daily limit counts an unfinished clip at this). Absent on older jobs. */
+  estimateUsd?: number;
   reason?: string;
   /** Id of the VideoRecord (equals the job id) once done. */
   videoId?: string;

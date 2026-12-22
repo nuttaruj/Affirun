@@ -38,5 +38,5 @@ export function characterLabel(c: Character): string {
 }
 
 export function summaryOf(d: ClipDefaults): string {
-  return `ฉาก ${labelOf(SCENES, d.scene)} · โทน ${labelOf(TONES, d.tone)} · ตัวหนังสือ ${labelOf(TEXT_STYLES, d.text)} · ${d.seconds} วินาที · ${characterLabel(d.character)}`;
+  return `ฉาก ${labelOf(SCENES, d.scene)} · โทน ${labelOf(TONES, d.tone)} · ตัวหนังสือ ${labelOf(TEXT_STYLES, d.text)} · ${d.autoLength ? "ระบบเลือกความยาว" : `${d.seconds} วินาที`} · ${characterLabel(d.character)}`;
 }

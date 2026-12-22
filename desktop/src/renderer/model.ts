@@ -1,3 +1,4 @@
+import type { AutopilotView } from "../core/autopilot";
 import type { ClipPhase, ClipView } from "../core/clip/controller";
 import type { Page } from "../core/layout";
 import type { ScanState } from "../core/ipc";
@@ -85,7 +86,7 @@ export interface StatusView {
 // The wording of main/scan.ts STOP_TEXT.login / .captcha (a test keeps them in step).
 export const scanStopKind = (reason: string | null): "login" | "captcha" | null => (reason === null ? null : /เข้าสู่ระบบ/.test(reason) ? "login" : /captcha/i.test(reason) ? "captcha" : null);
 
-export function statusOf(scan: ScanState, views: readonly ClipView[]): StatusView {
+export function statusOf(scan: ScanState, views: readonly ClipView[], auto?: AutopilotView): StatusView {
   const work: string[] = [];
   const alerts: Alert[] = [];
   if (scan.running) work.push(`กำลังสแกน หน้า ${Math.max(1, scan.page)}`);
@@ -95,6 +96,10 @@ export function statusOf(scan: ScanState, views: readonly ClipView[]): StatusVie
   const stop = scan.running ? null : scanStopKind(scan.reason);
   if (stop === "login") alerts.push({ id: "scan-login", text: "Shopee ยังไม่ได้ล็อกอิน สแกนหยุด", page: "account", action: "ไปที่บัญชี" });
   if (stop === "captcha") alerts.push({ id: "scan-captcha", text: "Shopee ขอยืนยันตัวตน (captcha) สแกนหยุด", page: "account", action: "ไปที่บัญชี" });
+  if (auto?.enabled) {
+    if (auto.attention) alerts.push({ id: "autopilot", text: `Autopilot: ${auto.text}`, page: "autopilot", action: "ดู Autopilot" });
+    else if (work.length === 0) work.push(`Autopilot: ${auto.text}`);
+  }
   const failed = views.filter((v) => clipStatusOf(v.phase) === "failed").length;
   if (failed > 0) alerts.push({ id: "clip-failed", text: `คลิปล้มเหลว ${failed} ตัว`, page: "clips", clipFilter: "failed", action: "ดูคลิป" });
   const paused = views.filter((v) => clipStatusOf(v.phase) === "paused").length;

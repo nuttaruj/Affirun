@@ -7,6 +7,13 @@ export interface Job {
   createdAt: string;
   [k: string]: unknown;
 }
+/** A job file that cannot be read: what it cost and which product it was for are unknown. */
+export class BrokenJobError extends Error {
+  constructor(readonly file: string) {
+    super(`unreadable job file ${file}`);
+    this.name = "BrokenJobError";
+  }
+}
 export interface VideoRecord {
   id: string;
   jobId: string;
@@ -34,7 +41,8 @@ export interface ClipDb {
   listProducts(): Promise<Product[]>;
   putJob(job: Job): Promise<void>;
   getJob(id: string): Promise<Job | undefined>;
-  listJobs(): Promise<Job[]>;
+  /** An unreadable job file is left out, or with `strict` throws: whoever spends money by these files must not miss one. */
+  listJobs(strict?: boolean): Promise<Job[]>;
   putVideo(video: VideoRecord): Promise<void>;
   getVideo(id: string): Promise<VideoRecord | undefined>;
   /** Cheap existence check (no bytes read). */

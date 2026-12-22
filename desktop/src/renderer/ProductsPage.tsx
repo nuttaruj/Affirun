@@ -4,7 +4,7 @@ import type { Page } from "../core/layout";
 import type { ProductsSnapshot } from "../core/store/productStore";
 import type { Product } from "../core/research/shopee";
 import type { ClipDefaults } from "../core/style/catalog";
-import { QueueBar } from "./Clips";
+import { AUTO_WAIT_TEXT, QueueBar } from "./Clips";
 import { ProductCard } from "./ProductCard";
 import { ProductDrawer } from "./ProductDrawer";
 import { checklistOf, FILTERS, lastScanAt, SORTS, visibleRows, type ProductFilter, type ProductSort, type StepId } from "./model";
@@ -89,7 +89,7 @@ export function ProductsPage(p: ProductsPageProps) {
     }
   };
 
-  const blocked = (id: string): string | null => (!settings ? "กำลังโหลดการตั้งค่า" : !p.keySet ? "ใส่ API key ในตั้งค่าก่อน" : !p.orReady ? "เลือกโมเดลวิดีโอในตั้งค่าก่อน" : p.isBusy(id) ? "กำลังมีงานสร้างคลิปอยู่" : existingClip(clips, id) ? HAS_CLIP_TEXT : null);
+  const blocked = (id: string): string | null => (!settings ? "กำลังโหลดการตั้งค่า" : !p.keySet ? "ใส่ API key ในตั้งค่าก่อน" : !p.orReady ? "เลือกโมเดลวิดีโอในตั้งค่าก่อน" : clips.autoRunning ? AUTO_WAIT_TEXT : p.isBusy(id) ? "กำลังมีงานสร้างคลิปอยู่" : existingClip(clips, id) ? HAS_CLIP_TEXT : null);
   const open = p.openId ? snap.rows.find((r) => r.product.id === p.openId) : undefined;
   const q = clips.queue;
   const sel = p.selected;

@@ -1,3 +1,4 @@
+import type { AutopilotSettings, AutopilotView } from "./autopilot";
 import type { ClipView, QueueView } from "./clip/controller";
 import type { QueueItem } from "./clip/queue";
 import type { VideoModelInfo } from "./openrouter/video";
@@ -40,6 +41,9 @@ export const CH = {
   clipsRemove: "clips:remove",
   clipsRead: "clips:read",
   clipsReveal: "clips:reveal",
+  autopilotGet: "autopilot:get",
+  autopilotSet: "autopilot:set",
+  autopilotChanged: "autopilot:changed",
   overlayRequest: "overlay:request",
   overlayResult: "overlay:result",
 } as const;
@@ -80,6 +84,8 @@ export interface ClipsSnapshot {
   queue: QueueView;
   resuming: boolean;
   queueRunning: boolean;
+  /** Of that, the autopilot: the owner's own buttons wait. */
+  autoRunning: boolean;
   /** Products whose own clip is in flight or unfinished. */
   busy: string[];
   totalCostUsd: number;
@@ -153,6 +159,11 @@ export interface AffirunApi {
   readClip(videoId: string): Promise<Uint8Array | null>;
   /** Shows the clip's file in Finder. */
   revealClip(productId: string): Promise<void>;
+
+  autopilot(): Promise<AutopilotView>;
+  /** `enabled: true` is the owner's standing consent to paid clips within the daily limits. */
+  setAutopilot(patch: Partial<AutopilotSettings>): Promise<AutopilotView>;
+  onAutopilotChanged(cb: (v: AutopilotView) => void): () => void;
 
   onOverlayRequest(cb: (job: OverlayJob) => void): () => void;
   sendOverlayResult(outcome: OverlayOutcome): Promise<void>;

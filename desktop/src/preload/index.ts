@@ -47,6 +47,10 @@ const api: AffirunApi = {
   readClip: (videoId) => ipcRenderer.invoke(CH.clipsRead, videoId),
   revealClip: (productId) => ipcRenderer.invoke(CH.clipsReveal, productId),
 
+  autopilot: () => ipcRenderer.invoke(CH.autopilotGet),
+  setAutopilot: (patch) => ipcRenderer.invoke(CH.autopilotSet, patch),
+  onAutopilotChanged: subscribe(CH.autopilotChanged),
+
   onOverlayRequest: subscribe(CH.overlayRequest),
   sendOverlayResult: (outcome) => ipcRenderer.invoke(CH.overlayResult, outcome),
 };

@@ -70,6 +70,8 @@ export interface ClipDefaults {
   scene: SceneChoice;
   tone: ToneChoice;
   text: TextChoice;
+  /** The system picks 10 or 20 seconds per product; `seconds` is then not used. */
+  autoLength: boolean;
   seconds: number;
   character: Character;
   banned: string[];
@@ -97,6 +99,7 @@ export const DEFAULT_CLIP_DEFAULTS: ClipDefaults = {
   scene: "pov",
   tone: "friendly",
   text: "minimal",
+  autoLength: true,
   seconds: 10,
   character: { type: "none" },
   banned: [],

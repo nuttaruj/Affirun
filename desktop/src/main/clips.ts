@@ -1,6 +1,6 @@
 import { mkdir, readFile, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { isSafeVideoId, type ClipDb, type ClipMeta, type Job, type VideoRecord } from "../core/clip/db";
+import { BrokenJobError, isSafeVideoId, type ClipDb, type ClipMeta, type Job, type VideoRecord } from "../core/clip/db";
 import type { Product } from "../core/research/shopee";
 import { writeFileAtomic } from "./fileStore";
 
@@ -59,7 +59,7 @@ export function createFileClipDb(o: FileClipDbOptions): ClipDb {
       const j = await readJob(jobPath(id));
       return j && j.id === id ? j : undefined;
     },
-    async listJobs() {
+    async listJobs(strict = false) {
       let names: string[];
       try {
         names = await readdir(jobsDir);
@@ -72,6 +72,7 @@ export function createFileClipDb(o: FileClipDbOptions): ClipDb {
         if (!n.endsWith(".json")) continue;
         const j = await readJob(join(jobsDir, n));
         if (j && `${j.id}.json` === n) out.push(j);
+        else if (strict) throw new BrokenJobError(n);
       }
       return out;
     },

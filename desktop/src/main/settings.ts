@@ -31,9 +31,10 @@ export class SettingsStore {
   }
 
   /** The patch is cleaned like stored JSON (untrusted); memory changes only after the write worked. */
-  update(patch: Partial<AppSettings>): Promise<AppSettings> {
+  update(patch: Partial<AppSettings> | ((cur: AppSettings) => Partial<AppSettings>)): Promise<AppSettings> {
     return this.serial(async () => {
-      const next = cleanSettings({ ...(await this.load()), ...patch });
+      const cur = await this.load();
+      const next = cleanSettings({ ...cur, ...(typeof patch === "function" ? patch(cur) : patch) });
       await this.io.write(JSON.stringify(next));
       return (this.value = next);
     });

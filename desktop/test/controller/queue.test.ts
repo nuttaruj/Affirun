@@ -682,3 +682,97 @@ describe("queue rules", () => {
     expect(c.queue).toMatchObject({ total: 0, ok: 0 });
   });
 });
+
+describe("two lanes", () => {
+  it("makes 2 clips at once, each product once, and burns text in one at a time", async () => {
+    const w = await world(5);
+    let live = 0, most = 0, rendering = 0, mostRendering = 0;
+    const runClip = vi.fn<typeof engineRun>(async (...a) => {
+      most = Math.max(most, ++live);
+      await new Promise((r) => setTimeout(r, 2));
+      try {
+        return await engineRun(...a);
+      } finally {
+        live--;
+      }
+    });
+    const { c } = w.make({ lanes: 2, runClip, renderOverlay: async () => {
+      mostRendering = Math.max(mostRendering, ++rendering);
+      await new Promise((r) => setTimeout(r, 2));
+      rendering--;
+      return new Blob([MP4, MP4]);
+    } });
+    await c.mount();
+    await c.startQueue(ids(5).map((i) => ({ productId: `shopee:${i}` })), D);
+    expect([most, mostRendering]).toEqual([2, 1]);
+    expect(runClip.mock.calls.map((a) => a[0].id).sort()).toEqual(ids(5).map((i) => `shopee:${i}`));
+    expect(c.queue).toMatchObject({ running: false, total: 5, k: 5, ok: 5, failed: 0, skipped: [], pending: 0 });
+  });
+
+  it("a queued product that already has a clip is skipped, not made again", async () => {
+    const w = await world(2);
+    const { c, runClip } = w.make({ lanes: 2 });
+    await c.mount();
+    await c.startQueue([{ productId: "shopee:1" }], D);
+    await c.startQueue([{ productId: "shopee:1" }, { productId: "shopee:2" }], D);
+    expect(runClip.mock.calls.map((a) => a[0].id)).toEqual(["shopee:1", "shopee:2"]);
+    expect(c.queue.skipped).toEqual([{ productId: "shopee:1", reason: "มีคลิปแล้ว" }]);
+  });
+
+  it("the autopilot and the queue never run together", async () => {
+    const w = await world(3);
+    const { c, runClip } = w.make({ lanes: 2 });
+    await c.mount();
+    const list = [product({ id: "shopee:1", itemId: "1" })];
+    let queued: boolean | undefined;
+    await c.runAuto(async () => {
+      const p = list.shift();
+      if (p) queued = await c.startQueue([{ productId: "shopee:2" }], D);
+      return p ? { product: p, seconds: 10, style: LEGACY_STYLE } : null;
+    }, () => undefined);
+    expect(queued).toBe(false);
+    expect(((await getJob(w.db, "job-1")) as ClipJob).auto).toBe(true);
+    expect(runClip).toHaveBeenCalledTimes(1);
+    expect(c.working).toBe(false);
+  });
+
+  it("system-picked length: each clip gets its product's own length; a notice takes nothing from the queue", async () => {
+    const w = await world(2);
+    const runClip = vi.fn<typeof engineRun>(async (p, o) => ({ jobId: `x${p.itemId}`, state: "failed", seconds: o.seconds, costUsd: 0, costEstimated: true }));
+    const { c } = w.make({ lanes: 2, runClip, autoLength: async () => ({ pick: (p) => (p.itemId === "1" ? 20 : 10) }) });
+    await c.mount();
+    await c.startQueue(ids(2).map((i) => ({ productId: `shopee:${i}` })), D);
+    expect(runClip.mock.calls.map((a) => [a[0].itemId, a[1].seconds])).toEqual([["1", 20], ["2", 10]]);
+    const bad = w.make({ autoLength: async () => ({ notice: "ทำไม่ได้" }) });
+    await bad.c.mount();
+    expect(await bad.c.startQueue([{ productId: "shopee:2" }], D)).toBe(false);
+    expect(bad.c.notice).toBe("ทำไม่ได้");
+  });
+
+  it("a held resume polls the sent segment but sends no new one, and leaves the job resumable", async () => {
+    const w = await world(1, planJson(2));
+    await putJob(w.db, { id: "job-9", productId: "shopee:1", itemId: "1", status: "generating", state: "generating", createdAt: NOW.toISOString(), seconds: 20, requestedSeconds: 20, costUsd: 0, costEstimated: true, plan: planJson(2), segments: [{ status: "submitted", interactionId: "int-1" }, { status: "pending" }] } as unknown as ClipJob);
+    const { c } = w.make();
+    await c.mount();
+    await c.resume(async () => "พักไว้");
+    expect(w.fake.interactionPosts()).toHaveLength(0);
+    const j = (await getJob(w.db, "job-9")) as ClipJob;
+    expect([j.state, j.segments[0]!.status, j.segments[1]!.status]).toEqual(["generating", "completed", "pending"]);
+    expect(c.views.get("shopee:1")).toMatchObject({ phase: "paused", reason: "พักไว้" });
+    await c.resume();
+    expect(w.fake.interactionPosts()).toHaveLength(1);
+    expect(c.views.get("shopee:1")!.phase).toBe("done");
+  });
+
+  it("switching off during a 429 wait stops the retry; the segment stays to be sent", async () => {
+    const w = await world(1, planJson(2), { postStatus: () => 429 });
+    await putJob(w.db, { id: "job-9", productId: "shopee:1", itemId: "1", status: "generating", state: "generating", createdAt: NOW.toISOString(), seconds: 20, requestedSeconds: 20, costUsd: 0, costEstimated: true, plan: planJson(2), segments: [{ status: "completed", interactionId: "int-1", costUsd: 1 }, { status: "pending" }] } as unknown as ClipJob);
+    const { c } = w.make();
+    await c.mount();
+    let asked = 0;
+    await c.resume(async () => (++asked === 1 ? null : "ปิดแล้ว"));
+    expect(w.fake.interactionPosts()).toHaveLength(1);
+    const j = (await getJob(w.db, "job-9")) as ClipJob;
+    expect([j.state, j.segments[1]!.status]).toEqual(["generating", "pending"]);
+  });
+});

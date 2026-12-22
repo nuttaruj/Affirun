@@ -185,7 +185,8 @@ export function Settings({ settings, onSettings, catalog, onCatalog }: Props) {
       </label>
       <label className="field">
         ความยาว
-        <select value={draft.seconds} onChange={(e) => patchDraft({ seconds: Number(e.target.value) })}>
+        <select value={draft.autoLength ? "auto" : draft.seconds} onChange={(e) => patchDraft(e.target.value === "auto" ? { autoLength: true } : { autoLength: false, seconds: Number(e.target.value) })}>
+          <option value="auto">ให้ระบบเลือก (10 หรือ 20 วินาที ตามสินค้า)</option>
           {CLIP_LENGTHS.map((n) => (
             <option key={n} value={n}>
               {n} วินาที

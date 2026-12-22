@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { TAB_LABEL, type Platform } from "../core/platforms";
+import { DEFAULT_AUTOPILOT, type AutopilotView } from "../core/autopilot";
+import { AUTO_SECONDS, autoSeconds } from "../core/clip/autoLength";
 import { estimate } from "../core/clip/cost";
 import { CLIP_LENGTHS, confirmText } from "../core/clip/format";
 import type { QueueItem } from "../core/clip/queue";
@@ -10,6 +12,7 @@ import { selectableDurations, type VideoModelInfo } from "../core/openrouter/vid
 import type { Product } from "../core/research/shopee";
 import type { ProductsSnapshot } from "../core/store/productStore";
 import { SCENES, TEXT_STYLES, TONES } from "../core/style/catalog";
+import { AutopilotPage } from "./AutopilotPage";
 import { ClipsPage } from "./Clips";
 import { existingClip, HAS_CLIP_TEXT, ProductsPage } from "./ProductsPage";
 import { Choices, Settings } from "./Settings";
@@ -25,6 +28,7 @@ const EMPTY_CLIPS: ClipsSnapshot = {
   queue: { running: false, stopping: false, total: 0, k: 0, ok: 0, failed: 0, skipped: [], pending: 0, lengths: "", stopReason: "" },
   resuming: false,
   queueRunning: false,
+  autoRunning: false,
   busy: [],
   totalCostUsd: 0,
 };
@@ -50,6 +54,7 @@ export function App() {
   const [scan, setScan] = useState<ScanState>({ running: false, page: 0, newCount: 0, seenCount: 0, target: 100, reason: null });
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [clips, setClips] = useState<ClipsSnapshot>(EMPTY_CLIPS);
+  const [auto, setAuto] = useState<AutopilotView>({ ...DEFAULT_AUTOPILOT, text: "", attention: false, madeToday: 0, spentToday: 0 });
   const [catalog, setCatalog] = useState<VideoModelInfo[]>([]);
   /** Product ids in the order they were ticked. */
   const [selected, setSelected] = useState<string[]>([]);
@@ -67,6 +72,8 @@ export function App() {
     void api.getSettings().then(setSettings);
     void api.clipsState().then(setClips);
     void api.scanState().then(setScan);
+    void api.autopilot().then(setAuto);
+    const offAuto = api.onAutopilotChanged(setAuto);
     const offScan = api.onScanState(setScan);
     const offTabs = api.onTabsState(setTabs);
     const offProducts = api.onProductsChanged(setSnap);
@@ -75,6 +82,7 @@ export function App() {
     const offOverlay = listenForOverlay(api);
     void api.clipsMount();
     return () => {
+      offAuto();
       offTabs();
       offScan();
       offProducts();
@@ -116,7 +124,7 @@ export function App() {
 
   const rowIds = new Set(snap.rows.map((r) => r.product.id));
   const sel = selected.filter((id) => rowIds.has(id));
-  const lenBad = provider === "openrouter" && sel.length > 0 && defaults !== undefined && !orDurations.includes(defaults.seconds);
+  const lenBad = provider === "openrouter" && sel.length > 0 && defaults !== undefined && !(defaults.autoLength ? AUTO_SECONDS.some((s) => orDurations.includes(s)) : orDurations.includes(defaults.seconds));
   const titleOf = (id: string) => snap.rows.find((r) => r.product.id === id)?.product.title ?? clips.views.find((v) => v.productId === id)?.title ?? id;
   const dropTweaks = (ids: string[]) => setTweaks((all) => Object.fromEntries(Object.entries(all).filter(([id]) => !ids.includes(id))));
   // Unticking forgets that product's tweak, so a hidden tweak never lingers.
@@ -128,7 +136,7 @@ export function App() {
   const openDialog = (product: Product) => {
     if (!defaults) return;
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const want = defaults.seconds;
+    const want = (defaults.autoLength ? autoSeconds(product, provider === "openrouter" ? orDurations : undefined) : undefined) ?? defaults.seconds;
     setDialog({ product, seconds: provider === "openrouter" ? (orDurations.includes(want) ? want : (orDurations[0] ?? 0)) : want });
   };
   const openTweak = (product: Product) => {
@@ -201,7 +209,7 @@ export function App() {
   };
 
   const est = dialog ? (provider === "openrouter" ? estimateOpenRouter(orInfo, dialog.seconds) : estimate(dialog.seconds)) : null;
-  const status = statusOf(scan, clips.views);
+  const status = statusOf(scan, clips.views, auto);
 
   return (
     <div className="shell">
@@ -257,6 +265,7 @@ export function App() {
             }}
           />
         )}
+        {page === "autopilot" && <AutopilotPage view={auto} auto={defaults?.autoLength ?? true} seconds={defaults?.seconds ?? 10} go={go} />}
         {page === "account" && <AccountPage active={tabs.active} onSelect={(p) => void window.affirun.selectTab(p)} onLogout={logout} />}
         {page === "settings" && (settings ? <Settings settings={settings} onSettings={setSettings} catalog={catalog} onCatalog={setCatalog} /> : <p className="empty">กำลังโหลดการตั้งค่า ...</p>)}
       </main>
@@ -275,7 +284,7 @@ export function App() {
                 ))}
               </select>
             </label>
-            <p className="note">{summaryOf({ ...defaults, ...tweaks[dialog.product.id], seconds: dialog.seconds })}</p>
+            <p className="note">{summaryOf({ ...defaults, ...tweaks[dialog.product.id], autoLength: false, seconds: dialog.seconds })}</p>
             <div className="banner banner-warn" role="alert">
               <p>{confirmText(est)}</p>
             </div>

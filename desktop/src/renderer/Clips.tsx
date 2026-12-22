@@ -229,6 +229,8 @@ export function ClipsPage({ snap, filter, setFilter, openId, setOpenId, hasProdu
   );
 }
 
+export const AUTO_WAIT_TEXT = "Autopilot กำลังทำงานอยู่ ถ้าจะสร้างเอง ให้ปิด Autopilot แล้วรอคลิปที่ทำอยู่เสร็จก่อน";
+
 export function QueueBar({
   snap,
   selectedCount,
@@ -251,6 +253,7 @@ export function QueueBar({
   const q = snap.queue;
   return (
     <section className="queue-bar" aria-label="คิวสร้างคลิป">
+      {snap.autoRunning && <p className="note">{AUTO_WAIT_TEXT}</p>}
       {q.running ? (
         <>
           <p role="status" className="num">
@@ -267,10 +270,10 @@ export function QueueBar({
             {q.stopReason ? `${q.stopReason} · ` : ""}คิวค้าง {q.pending} คลิป{q.lengths ? ` · ความยาว ${q.lengths}` : ""}
           </p>
           <div className="row">
-            <button className="btn btn-primary btn-sm" disabled={snap.resuming} onClick={() => void window.affirun.resumeQueue()}>
+            <button className="btn btn-primary btn-sm" disabled={snap.resuming || snap.autoRunning} onClick={() => void window.affirun.resumeQueue()}>
               ทำต่อ
             </button>
-            <button className="btn btn-sm" onClick={() => void window.affirun.clearQueue()}>
+            <button className="btn btn-sm" disabled={snap.autoRunning} onClick={() => void window.affirun.clearQueue()}>
               ล้างคิว
             </button>
           </div>
@@ -280,10 +283,10 @@ export function QueueBar({
           <p className="num">
             เลือก {selectedCount} สินค้า · {summary}
           </p>
-          <p className="note">กดเริ่มสร้าง = ยืนยันสร้างทุกคลิปในรอบนี้ (เสียเงินตามจริง) ทำทีละคลิป</p>
+          <p className="note">กดเริ่มสร้าง = ยืนยันสร้างทุกคลิปในรอบนี้ (เสียเงินตามจริง) ทำพร้อมกันครั้งละ 2 คลิป</p>
           {lenBad && <p className="note">ความยาวที่เลือกโมเดลนี้ไม่รองรับ</p>}
           {note && <p className="note">{note}</p>}
-          <button className="btn btn-primary" disabled={!canStart || lenBad || snap.resuming} onClick={onStart}>
+          <button className="btn btn-primary" disabled={!canStart || lenBad || snap.resuming || snap.autoRunning} onClick={onStart}>
             เริ่มสร้าง {selectedCount} คลิป
           </button>
         </>

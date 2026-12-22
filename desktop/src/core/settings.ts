@@ -1,3 +1,4 @@
+import { cleanAutopilot, type AutopilotSettings } from "./autopilot";
 import { capSeconds } from "./plan/planner";
 import { isObj, len } from "./plan/schema";
 import {
@@ -74,6 +75,8 @@ export function cleanClipDefaults(v: unknown): ClipDefaults {
     scene: oneOf(o.scene, [...SCENES.map((s) => s.id), RANDOM], d.scene),
     tone: oneOf(o.tone, [...TONES.map((t) => t.id), RANDOM], d.tone),
     text: oneOf(o.text, [...TEXT_STYLES.map((t) => t.id), RANDOM], d.text),
+    // A 20 or 30 saved before this choice existed was picked by hand and stays; 10 was the old default.
+    autoLength: typeof o.autoLength === "boolean" ? o.autoLength : seconds(o.seconds, d.seconds) === d.seconds,
     seconds: seconds(o.seconds, d.seconds),
     character: cleanCharacter(o.character),
     banned: strings(o.banned),
@@ -90,10 +93,11 @@ export interface AppSettings {
   provider: Provider;
   openrouterModel: string;
   clipDefaults: ClipDefaults;
+  autopilot: AutopilotSettings;
 }
 
 /** Stored JSON is untrusted: every field falls back to its default. */
 export function cleanSettings(v: unknown): AppSettings {
   const o = isObj(v) ? v : {};
-  return { provider: cleanProvider(o.provider), openrouterModel: cleanModelId(o.openrouterModel), clipDefaults: cleanClipDefaults(o.clipDefaults) };
+  return { provider: cleanProvider(o.provider), openrouterModel: cleanModelId(o.openrouterModel), clipDefaults: cleanClipDefaults(o.clipDefaults), autopilot: cleanAutopilot(o.autopilot) };
 }

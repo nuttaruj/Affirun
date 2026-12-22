@@ -12,10 +12,10 @@ import { checklistOf, clipStatusOf, filterClips, lastScanAt, scanStopKind, statu
 const WIN = { width: 1440, height: 900 };
 
 describe("page and browser layout (main owns the bounds)", () => {
-  it("accepts only the four known pages", () => {
+  it("accepts only the known pages", () => {
     for (const p of PAGES) expect(isPage(p)).toBe(true);
     for (const bad of ["Account", "overview", "", "__proto__", null, undefined, 3, {}, ["account"]]) expect(isPage(bad)).toBe(false);
-    expect([...PAGES]).toEqual(["products", "clips", "account", "settings"]);
+    expect([...PAGES]).toEqual(["products", "clips", "autopilot", "account", "settings"]);
   });
 
   it("shows the selected browser at full content width on the account page only", () => {
@@ -25,7 +25,7 @@ describe("page and browser layout (main owns the bounds)", () => {
     expect(planViews("account", "facebook", WIN).map((v) => v.attached)).toEqual([false, true]);
   });
 
-  it.each(["products", "clips", "settings"] as const)("on %s the selected view stays loaded and full-size but off-screen", (page) => {
+  it.each(["products", "clips", "autopilot", "settings"] as const)("on %s the selected view stays loaded and full-size but off-screen", (page) => {
     const v = planViews(page, "shopee", WIN)[0]!;
     expect(v.attached).toBe(true);
     expect(v.bounds.x + v.bounds.width).toBeLessThanOrEqual(0);
