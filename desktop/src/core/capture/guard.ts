@@ -1,4 +1,4 @@
-/** Same guard as extension/lib/capture.ts, applied to a response body read through CDP. Nothing here sends a request. */
+/** Applied to a response body read through CDP. Nothing here sends a request. */
 export const SHOPEE_ORIGIN = "https://affiliate.shopee.co.th";
 export const LIST_PATH = "/api/v3/offer/product/list";
 export const MAX_BODY_CHARS = 2 * 1024 * 1024;

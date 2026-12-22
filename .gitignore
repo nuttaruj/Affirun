@@ -18,10 +18,8 @@ backend/samples
 backend/test/.out/
 backend/.vitest/
 backend/data/
-extension/node_modules
-extension/.output
-extension/.wxt
-extension/.vitest/
+# Retired Chrome extension: not distributed; old code is in git history.
+extension/
 desktop/node_modules
 desktop/out
 desktop/dist
