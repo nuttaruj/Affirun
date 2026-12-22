@@ -1,10 +1,20 @@
 # Local planning documents; review sharing before tracking them in a future repository.
 docs/rolepod/
-backend/.env
+# Secrets: any env file, key or certificate. Only the empty example is tracked.
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.p8
+*.key
 backend/node_modules
 backend/runs
 backend/samples
+# Local agent state, worktrees and evidence.
+.claude/
 .rolepod/
+.worktrees/
 backend/test/.out/
 backend/.vitest/
 backend/data/
@@ -17,3 +27,6 @@ desktop/out
 desktop/dist
 desktop/.vitest/
 .DS_Store
+# Runtime output and captures that can hold account or product data.
+*.log
+*.har
